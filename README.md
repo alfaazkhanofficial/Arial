@@ -81,6 +81,7 @@ Contributions, suggestions, and bug reports are welcome, subject to the project'
 
 Check the repository's selected license for the terms governing use, modification, and distribution.
 
+Created by Tezbuilds
 ---
 
 **ARIAL — Intelligence for your desktop.**
