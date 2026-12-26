@@ -1,87 +1,81 @@
-# ARIAL — AI Desktop Assistant
+# ARIAL OS Gen 1
 
-**An intelligent AI-powered assistant for Windows.**
+**ARIAL** is a 100% free, local-first Windows AI desktop companion and mobile remote assistant created by **Alfaaz Khan**.  
+No sign-in, no subscriptions, and no paywalls — bring your own free API key (Google Gemini or OpenRouter) and everything runs directly on your machine.
 
-ARIAL is a Windows desktop AI assistant designed to bring real-time awareness, contextual understanding, intelligent automation, and autonomous task execution into one modern desktop experience.
+- **Releases & Auto-Updates:** https://github.com/alfaazkhanofficial/Arial/releases
+- **ARIAL Remote PWA (Fixed Mobile URL):** https://arial-remote.alfaazkhan3617.workers.dev
 
-## ✨ Features
+---
 
-- 🧠 **AI Intelligence** — Connect with supported AI providers for intelligent assistance.
-- 👁️ **Real-Time Awareness** — Designed for contextual perception and understanding.
-- ⚡ **Smart Automation** — Simplify desktop tasks through AI-driven workflows.
-- 🖥️ **Desktop Integration** — A dedicated Windows application built with Electron.
-- 🐍 **Python Backend** — Supports backend processing and application logic.
-- 🔄 **Auto-Updates** — Update infrastructure designed to support future releases.
-- 🎨 **Modern Interface** — A clean, futuristic user experience.
+## Key Features
 
-## 🛠️ Technology Stack
+- **First-Run Onboarding Wizard (`ARIAL OS Gen 1`)**: Automatic hardware scan (`CPU`, `RAM`, `OS`, `Display`), companion persona selection, encrypted API key setup, and one-click ARIAL Remote activation.
+- **Voice Assistant & Live Calls**: Real-time desktop voice pipeline (`voice-runtime` + `stonic-voice`) plus mobile WebRTC / Cloudflare Relay voice calls with adaptive VAD, `gemini-3.8-flash-tts` / free Windows SAPI WAV synthesis, and camera photo understanding.
+- **PC Task & Screen Automation**: Executes Windows PowerShell/CMD actions (`shell-runner.js`), GUI mouse/keyboard automation (`computer-manager.js` with Gemini OpenAI-compat & OpenRouter support), persistent memory vault (`/memories/`), and live web search from both Desktop and ARIAL Remote.
+- **Bidirectional Cross-Sync (No Cloud Account Needed)**: To-do lists and Notes sync directly between ARIAL Desktop and ARIAL Remote over end-to-end encrypted SQLite (`remote_sync.db`) via the permanent Cloudflare Worker relay (`https://arial-remote.alfaazkhan3617.workers.dev`).
+- **Auto-Updater (`electron-updater`)**: Configured against `https://github.com/alfaazkhanofficial/Arial/releases/latest/download` with HTTPS enforcement and downgrade protection.
+- **Privacy & Biometric FaceLock**: DPAPI-encrypted local key storage (`key-store.js`) and webcam FaceLock gating for remote PC actions.
 
-- Electron
-- JavaScript
-- Python
-- Node.js
-- electron-builder
+---
 
-## 💻 Platform
+## Quick Start (End Users)
 
-- Windows 10/11 (64-bit; compatibility depends on the release)
+1. Download the latest Windows installer (`ARIAL Setup *.exe`) or portable binary (`ARIAL-Portable-*.exe`) from:  
+   **https://github.com/alfaazkhanofficial/Arial/releases**
+2. Launch **ARIAL** and complete the **4-step Onboarding**:
+   - Enter your name and review your system scan.
+   - Choose a companion character (`Assistant`, `Girlfriend`, `Bestie`, `Jarvis`, `Mentor`, `Bro`).
+   - Paste a free **Google Gemini API key** from [Google AI Studio](https://aistudio.google.com/apikey) (and optionally an OpenRouter key).
+   - Enable **ARIAL Remote**.
+3. On your phone, open **Settings → ARIAL Remote** on your PC, scan the QR code, or install `https://arial-remote.alfaazkhan3617.workers.dev` to your Home Screen.
 
-## 📥 Download
+---
 
-Visit the **Releases** page to find available builds:
+## Development & Release Build
 
-[Download ARIAL](../../releases)
+### Prerequisites
+- Node.js `>= 22`
+- Bundled/local runtimes in `resources/voice-runtime` and `resources/computer-runtime` (already included in workspace)
 
-Download the Windows installer and follow the installation instructions provided with the release.
-
-## 🚀 Development Setup
-
-Prerequisites:
-
-- Node.js and npm
-- Python version supported by the project
-- Git
-- Windows development environment
-
-Clone the repository:
-
-```bash
-git clone YOUR_REPOSITORY_URL
-cd YOUR_REPOSITORY_FOLDER
+### Run Locally
+```powershell
 npm install
-```
-
-Start the application using the development command configured in `package.json`:
-
-```bash
 npm start
 ```
 
-Build instructions and dependencies may vary by release. Check the project's configuration files before building.
+### Run Test Suites
+```powershell
+npm test
+node --test tests/arial-remote-clone.test.js
+```
 
-## 🔐 Security
+### Build Windows Installer & Release Manifest
+```powershell
+# 1. Build Remote PWA assets (if modified)
+cd apps/remote-pwa
+npm run build
+cd ../..
 
-- Never commit API keys, passwords, tokens, or private credentials.
-- Keep secrets in environment variables or an appropriate secure configuration.
-- Download releases only from trusted sources.
+# 2. Build Windows NSIS installer + Portable executable into release/
+npm run dist
 
-## 🗺️ Roadmap
+# 3. Generate SHA256SUMS.txt and latest-pc.json in release/
+npm run release:manifest
+```
 
-- Improve AI response speed and reliability.
-- Expand desktop automation capabilities.
-- Improve contextual awareness.
-- Strengthen update delivery and verification.
-- Continue refining the desktop interface.
+Upload the generated artifacts from `release/` (`ARIAL Setup *.exe`, `ARIAL-Portable-*.exe`, `latest.yml`, `*.blockmap`, `SHA256SUMS.txt`, `latest-pc.json`) to **https://github.com/alfaazkhanofficial/Arial/releases**.
 
-## 🤝 Contributing
-
-Contributions, suggestions, and bug reports are welcome, subject to the project's license and contribution guidelines.
-
-## 📄 License
-
-Check the repository's selected license for the terms governing use, modification, and distribution.
-
-Created by Tezbuilds
 ---
 
-**ARIAL — Intelligence for your desktop.**
+## Architecture Overview
+
+| Component | Path | Purpose |
+| --- | --- | --- |
+| Desktop Main Process | `electron/main.js` | Window lifecycle, IPC handlers, updaters, managers |
+| Preload Bridge | `electron/preload.js` | Strict context-isolated IPC allowlist |
+| Desktop UI & Onboarding | `dist/index.html`, `dist/assets/arial-onboarding.js` | Desktop HUD, Settings, Notes/Todos, Onboarding |
+| Remote Coordinator | `desktop/remote/` | E2EE pairing, `call.turn` voice/photo brain, WAV TTS, SQLite sync |
+| Remote PWA | `apps/remote-pwa/` | Installable mobile web app hosted on Cloudflare Workers |
+| Cloudflare Worker Relay | `services/cf-relay/` | Permanent free relay (`Durable Object` + static PWA assets) |
+| Auto-Updater | `electron/services/arial-updater.js`, `resources/app-update.yml` | GitHub Releases auto-update check & install |
