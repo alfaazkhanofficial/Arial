@@ -1,0 +1,4 @@
+provider: generic
+url: https://github.com/alfaazkhanofficial/Arial/releases/latest/download
+channel: latest
+updaterCacheDirName: arial-updater
