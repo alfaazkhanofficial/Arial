@@ -1,0 +1,1586 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  PairedPcRecord,
+  computeHmacSha256,
+  computeSixDigitSas,
+  getOrCreateDeviceIdentity,
+  idbClearAll,
+  idbGet,
+  idbSet,
+  sha256Base64Url,
+  signWithDeviceKey,
+} from './lib/crypto';
+import { MAX_FILE_BYTES, prepareCameraPhoto, sendFileInChunks, sha256Hex } from './lib/webrtc';
+import {
+  AudioRoute,
+  BeforeInstallPromptEvent,
+  CharacterItem,
+  ChatMessage,
+  ConfirmRequest,
+  LinkStatus,
+  NoteItem,
+  Page,
+  PendingAttachment,
+  RoutineItem,
+  UndoState,
+} from './types';
+import { OrbState } from './components/ParticleOrb';
+import { CircuitHero } from './components/CircuitHero';
+import { CallOverlay } from './components/CallOverlay';
+import { ChatPage } from './components/ChatPage';
+import { TasksPage } from './components/TasksPage';
+import { NoteEditorPage, NotesPage } from './components/NotesPages';
+import { AutomationsPage } from './components/AutomationsPage';
+import {
+  ConfirmActionModal,
+  HowCallsWorkSheet,
+  MemorySheet,
+  SettingsDialog,
+  Sidebar,
+  UndoToast,
+} from './components/Sheets';
+import {
+  CheckCircle2Icon,
+  CheckIcon,
+  ChevronRightIcon,
+  MenuIcon,
+  MessageSquareIcon,
+  PhoneIcon,
+  PinIcon,
+  PlusIcon,
+  SettingsIcon,
+} from './components/Icons';
+
+const DEFAULT_RELAY =
+  (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_RELAY_URL || window.location.origin;
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Read failed'));
+    reader.onload = () => {
+      const s = String(reader.result || '');
+      const idx = s.indexOf(',');
+      resolve(idx === -1 ? s : s.slice(idx + 1));
+    };
+    reader.readAsDataURL(blob);
+  });
+}
+
+function fmtRelTime(ts: number) {
+  const mins = Math.max(0, Math.round((Date.now() - ts) / 60000));
+  if (mins < 1) return 'Now';
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 24) return `${hrs}h`;
+  return `${Math.round(hrs / 24)}d`;
+}
+
+function startOfDay(d: Date) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+function noteTitle(n: NoteItem) {
+  const t = (n.title || '').trim();
+  if (t) return t;
+  const line = (n.body || '')
+    .split('\n')
+    .map((s) => s.trim())
+    .find(Boolean);
+  return line || 'New note';
+}
+
+export default function App() {
+  const [pairedPc, setPairedPc] = useState<PairedPcRecord | null>(null);
+  const [linkStatus, setLinkStatus] = useState<LinkStatus>('idle');
+  const [statusError, setStatusError] = useState('');
+  const [sasCode, setSasCode] = useState('');
+  const [pairInput, setPairInput] = useState('');
+  const [pendingPair, setPendingPair] = useState<{
+    pcId: string;
+    deviceId: string;
+    devicePublicKey: string;
+    relayUrl: string;
+  } | null>(null);
+
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [isInstalled, setIsInstalled] = useState(false);
+
+  // Navigation & Sheets
+  const [page, setPage] = useState<Page>('home');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<'all' | 'character'>('all');
+  const [howCallsOpen, setHowCallsOpen] = useState(false);
+
+  // Call overlay
+  const [inCall, setInCall] = useState(false);
+  const [callState, setCallState] = useState<OrbState>('idle');
+  const [muted, setMuted] = useState(false);
+  const [audioRoute, setAudioRoute] = useState<AudioRoute>('Speaker');
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [caption, setCaption] = useState('');
+  const [callSeconds, setCallSeconds] = useState(0);
+  const [pcBusyPrompt, setPcBusyPrompt] = useState(false);
+
+  // Chat
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [toolStatus, setToolStatus] = useState('');
+  const [historyItems, setHistoryItems] = useState<Array<{ id: string; title: string; updatedAt: number }>>([]);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+
+  // Tasks, Notes, Routines
+  const [items, setItems] = useState<NoteItem[]>([]);
+  const [editingNote, setEditingNote] = useState<NoteItem | null>(null);
+  const [routines, setRoutines] = useState<RoutineItem[]>([]);
+  const [undoToast, setUndoToast] = useState<UndoState | null>(null);
+
+  // Character & Avatar
+  const [characters, setCharacters] = useState<CharacterItem[]>([]);
+  const [activeCharId, setActiveCharId] = useState('female_girlfriend');
+  const [look, setLook] = useState<'waves' | 'bob' | 'silk'>('waves');
+  const [avatarOn, setAvatarOn] = useState(true);
+
+  const [confirmReq, setConfirmReq] = useState<ConfirmRequest | null>(null);
+  const [notifStatus, setNotifStatus] = useState<string>(() =>
+    typeof Notification !== 'undefined' ? Notification.permission : 'default'
+  );
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const ctrlRef = useRef<RTCDataChannel | null>(null);
+  const filesRef = useRef<RTCDataChannel | null>(null);
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const reconnectRef = useRef<number | null>(null);
+  const undoTimerRef = useRef<number | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const speechRecRef = useRef<{ abort?: () => void; stop?: () => void } | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const vadTimerRef = useRef<number | null>(null);
+  const mediaRecRef = useRef<MediaRecorder | null>(null);
+  const activeAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const playbackCtxRef = useRef<AudioContext | null>(null);
+  const playbackSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const aiSpeakingRef = useRef(false);
+  const inCallRef = useRef(false);
+  const mutedRef = useRef(false);
+  const suppressVadUntilRef = useRef(0);
+  const discardNextRecordingRef = useRef(false);
+  const unmuteEchoTimerRef = useRef<number | null>(null);
+  const sendCallTurnRef = useRef<(payload: Record<string, unknown>) => void>(() => {});
+
+  const pcOnline = linkStatus === 'ready';
+  const todos = useMemo(() => items.filter((i) => i.kind === 'todo' && !i.deleted_at), [items]);
+  const notes = useMemo(
+    () =>
+      items
+        .filter((i) => i.kind === 'note' && !i.deleted_at)
+        .sort((a, b) => (Boolean(a.pinned) !== Boolean(b.pinned) ? (a.pinned ? -1 : 1) : b.updated_at - a.updated_at)),
+    [items]
+  );
+
+  const todayStart = startOfDay(new Date());
+  const openTodos = useMemo(() => todos.filter((t) => !t.done), [todos]);
+  const doneTodayCount = useMemo(
+    () => todos.filter((t) => t.done && startOfDay(new Date(t.updated_at)) === todayStart).length,
+    [todos, todayStart]
+  );
+  const totalToday = openTodos.length + doneTodayCount;
+  const todoProgressPct = totalToday === 0 ? 0 : Math.round((doneTodayCount / totalToday) * 100);
+
+  const activeChar = characters.find((c) => c.id === activeCharId);
+  const charName = activeChar?.character || activeChar?.name || (pairedPc ? 'ARIAL' : 'ARIAL');
+  const relayBase = (pairedPc?.relayUrl || DEFAULT_RELAY).replace(/\/$/, '');
+  const hologramSrc = `${relayBase}/hologram/${look}.mp4`;
+
+  // Install prompt listener
+  useEffect(() => {
+    const onPrompt = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    const standalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      Boolean((navigator as unknown as { standalone?: boolean }).standalone);
+    if (standalone) setIsInstalled(true);
+    window.addEventListener('beforeinstallprompt', onPrompt);
+    window.addEventListener('appinstalled', () => {
+      setIsInstalled(true);
+      setInstallPrompt(null);
+    });
+    return () => window.removeEventListener('beforeinstallprompt', onPrompt);
+  }, []);
+
+  // Load IDB cache & connect
+  useEffect(() => {
+    (async () => {
+      const [saved, cachedItems, cachedMsgs, cachedRoutines, cachedChar] = await Promise.all([
+        idbGet<PairedPcRecord>('paired_pc'),
+        idbGet<NoteItem[]>('notes_cache'),
+        idbGet<ChatMessage[]>('last_chat'),
+        idbGet<RoutineItem[]>('routines_cache'),
+        idbGet<{ activeCharId?: string; look?: 'waves' | 'bob' | 'silk'; characters?: CharacterItem[] }>('char_cache'),
+      ]);
+      if (cachedItems) setItems(cachedItems);
+      if (cachedMsgs) setMessages(cachedMsgs);
+      if (cachedRoutines) setRoutines(cachedRoutines);
+      if (cachedChar?.characters) setCharacters(cachedChar.characters);
+      if (cachedChar?.activeCharId) setActiveCharId(cachedChar.activeCharId);
+      if (cachedChar?.look === 'waves' || cachedChar?.look === 'bob' || cachedChar?.look === 'silk') setLook(cachedChar.look);
+
+      const hashStr = window.location.hash.startsWith('#pc=') ? window.location.hash.slice(1) : '';
+      const hashPcId = hashStr ? new URLSearchParams(hashStr).get('pc') || '' : '';
+      if (hashPcId && (!saved || saved.pcId !== hashPcId || hashStr.includes('&s='))) {
+        const href = window.location.href;
+        setPairInput(href);
+        await submitPairingFromUrl(href);
+        window.history.replaceState(null, '', window.location.pathname);
+      } else if (saved) {
+        setPairedPc(saved);
+        connectRelay(saved);
+      }
+    })();
+    return () => {
+      if (reconnectRef.current) clearTimeout(reconnectRef.current);
+      wsRef.current?.close();
+    };
+  }, []);
+
+  // Call duration timer
+  useEffect(() => {
+    if (!inCall) return;
+    const t = window.setInterval(() => setCallSeconds((s) => s + 1), 1000);
+    return () => clearInterval(t);
+  }, [inCall]);
+
+  // Poll pending pair
+  useEffect(() => {
+    if (!pendingPair || pairedPc) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await fetch(
+          `${pendingPair.relayUrl}/v1/pair/${encodeURIComponent(pendingPair.pcId)}/status?deviceId=${encodeURIComponent(pendingPair.deviceId)}`
+        );
+        const data = await res.json();
+        if (cancelled || !data?.ok || data.pending) return;
+        if (data.approved) {
+          const pcRecord: PairedPcRecord = {
+            pcId: pendingPair.pcId,
+            pcPublicKey: data.pcPublicKey || '',
+            pcName: data.pcName || 'Windows PC',
+            deviceId: pendingPair.deviceId,
+            devicePublicKey: pendingPair.devicePublicKey,
+            relayUrl: pendingPair.relayUrl,
+          };
+          await idbSet('paired_pc', pcRecord);
+          setPairedPc(pcRecord);
+          setPendingPair(null);
+          setSasCode('');
+          connectRelay(pcRecord);
+        } else {
+          setPendingPair(null);
+          setSasCode('');
+          setStatusError('Pairing denied on your PC.');
+        }
+      } catch {}
+    };
+    const id = window.setInterval(poll, 1500);
+    poll();
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [pendingPair, pairedPc]);
+
+  const sendCtrl = useCallback((type: string, payload: Record<string, unknown> = {}) => {
+    const raw = JSON.stringify({ v: 1, id: crypto.randomUUID(), type, ts: Date.now(), replyTo: null, payload });
+    // Prefer the authenticated Cloudflare WebSocket relay: WebRTC DataChannels
+    // frequently stall on mobile 5G NATs or drop larger audio/chat frames.
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'relay.ctrl', raw }));
+      return true;
+    }
+    const dc = ctrlRef.current;
+    if (dc && dc.readyState === 'open') {
+      try {
+        dc.send(raw);
+        return true;
+      } catch {}
+    }
+    return false;
+  }, []);
+
+  const showUndo = useCallback((message: string, undoFn: () => void) => {
+    if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+    const id = Date.now();
+    const until = id + 4500;
+    setUndoToast({ id, message, until, undo: undoFn });
+    undoTimerRef.current = window.setTimeout(() => {
+      setUndoToast((cur) => (cur?.id === id ? null : cur));
+    }, 4500);
+  }, []);
+
+  function handleIncomingCtrl(env: { id: string; type: string; payload: Record<string, unknown> }) {
+    if (env.type === 'chat.delta') {
+      const delta = String(env.payload.delta || '');
+      setCallState('speaking');
+      setAudioLevel(0.75);
+      setCaption((prev) => (prev + delta).slice(-140));
+      setMessages((prev) => {
+        const last = prev[prev.length - 1];
+        const next =
+          last?.role === 'assistant' && last.streaming
+            ? [...prev.slice(0, -1), { ...last, text: last.text + delta }]
+            : [...prev, { id: env.id, role: 'assistant' as const, text: delta, streaming: true }];
+        idbSet('last_chat', next.map((m) => ({ ...m, streaming: false }))).catch(() => {});
+        return next;
+      });
+    } else if (env.type === 'chat.done') {
+      const fullText = String(env.payload.text || '');
+      setToolStatus('');
+      setAudioLevel(0.15);
+      if (!inCallRef.current) {
+        setCallState((cur) => (cur === 'idle' ? 'idle' : 'live'));
+      }
+      setMessages((prev) => {
+        const last = prev[prev.length - 1];
+        const next =
+          last?.role === 'assistant' && last.streaming
+            ? [...prev.slice(0, -1), { ...last, text: fullText || last.text, streaming: false }]
+            : fullText
+              ? [...prev, { id: env.id, role: 'assistant' as const, text: fullText, streaming: false }]
+              : prev;
+        idbSet('last_chat', next).catch(() => {});
+        return next;
+      });
+    } else if (env.type === 'chat.tool_status') {
+      setToolStatus(String(env.payload.label || ''));
+      setCallState('thinking');
+    } else if (env.type === 'history.list') {
+      setHistoryItems((env.payload.items as Array<{ id: string; title: string; updatedAt: number }>) || []);
+    } else if (env.type === 'history.get') {
+      const conv = env.payload.conversation as { messages?: ChatMessage[] } | null;
+      if (conv?.messages) setMessages(conv.messages);
+    } else if (env.type === 'character.list') {
+      const list = (env.payload.characters as CharacterItem[]) || [];
+      const nextCharId = typeof env.payload.activeCharacterId === 'string' ? env.payload.activeCharacterId : activeCharId;
+      const nextLook = env.payload.look === 'waves' || env.payload.look === 'bob' || env.payload.look === 'silk' ? env.payload.look : look;
+      setCharacters(list);
+      setActiveCharId(nextCharId);
+      setLook(nextLook);
+      idbSet('char_cache', { characters: list, activeCharId: nextCharId, look: nextLook }).catch(() => {});
+    } else if (env.type === 'sync.changed') {
+      setItems((prev) => {
+        const map = new Map(prev.map((n) => [n.id, n]));
+        for (const item of (env.payload.items as NoteItem[]) || []) map.set(item.id, item);
+        const merged = [...map.values()].filter((i) => !i.deleted_at);
+        idbSet('notes_cache', merged).catch(() => {});
+        return merged;
+      });
+    } else if (env.type === 'automations.list') {
+      const list = (env.payload.items as RoutineItem[]) || [];
+      setRoutines(list);
+      idbSet('routines_cache', list).catch(() => {});
+    } else if (env.type === 'automations.triggered') {
+      const name = String(env.payload.name || 'Routine');
+      const reply = String(env.payload.text || '');
+      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        new Notification(name, { body: reply.slice(0, 120) });
+      }
+      if (reply) {
+        setMessages((prev) => {
+          const next = [...prev, { id: env.id, role: 'assistant' as const, text: `**${name}**\n\n${reply}` }];
+          idbSet('last_chat', next).catch(() => {});
+          return next;
+        });
+      }
+    } else if (env.type === 'confirm.request') {
+      setConfirmReq(env.payload as unknown as ConfirmRequest);
+    } else if (env.type === 'call.ready') {
+      setCallState(mutedRef.current ? 'muted' : 'live');
+    } else if (env.type === 'call.state') {
+      const st = String(env.payload.state || '');
+      if (st === 'thinking') setCallState('thinking');
+      else if (st === 'ended') {
+        stopCallVoicePipeline();
+        setInCall(false);
+        setCallState('idle');
+      }
+    } else if (env.type === 'call.audio') {
+      playSpokenReply(
+        String(env.payload.text || ''),
+        String(env.payload.audioBase64 || ''),
+        String(env.payload.mimeType || 'audio/wav')
+      );
+    } else if (env.type === 'error') {
+      if (env.payload.code === 'pc_busy') setPcBusyPrompt(true);
+      else setStatusError(String(env.payload.message || 'PC error'));
+    }
+  }
+
+  async function submitPairingFromUrl(rawInput: string) {
+    setStatusError('');
+    const trimmed = String(rawInput || '').trim();
+    if (!trimmed) {
+      setStatusError('Scan the QR code from Settings → ARIAL Remote on your PC.');
+      return;
+    }
+    let pcId = '';
+    let secret = '';
+    let pcKeyHash = '';
+    let targetOrigin = DEFAULT_RELAY;
+    try {
+      let hashStr = '';
+      if (trimmed.startsWith('#')) hashStr = trimmed.slice(1);
+      else if (trimmed.startsWith('pc=')) hashStr = trimmed;
+      else {
+        const parsed = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`);
+        targetOrigin = parsed.origin || DEFAULT_RELAY;
+        hashStr = (parsed.hash || parsed.search || '').replace(/^[#?]/, '');
+      }
+      const p = new URLSearchParams(hashStr);
+      pcId = p.get('pc') || '';
+      secret = p.get('s') || '';
+      pcKeyHash = p.get('k') || '';
+    } catch {
+      setStatusError('Invalid pairing link format — click New QR Code on your PC.');
+      return;
+    }
+    if (!pcId || !secret) {
+      setStatusError('Pairing link is missing PC credentials — click New QR Code on your PC.');
+      return;
+    }
+    if (!window.crypto?.subtle) {
+      setStatusError('HTTPS connection required (use your trycloudflare.com QR link).');
+      return;
+    }
+    try {
+      const identity = await getOrCreateDeviceIdentity();
+      const hmac = await computeHmacSha256(secret, `${identity.publicKeySpki}||${pcId}`);
+      const resp = await fetch(`${targetOrigin}/v1/pair/${encodeURIComponent(pcId)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          deviceId: identity.deviceId,
+          publicKey: identity.publicKeySpki,
+          name: /iPhone|iPad/i.test(navigator.userAgent) ? 'iPhone' : 'Android Phone',
+          hmac,
+        }),
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        setStatusError(
+          resp.status === 403
+            ? 'Code expired — click New QR Code on your PC'
+            : errData.error === 'pc_offline'
+              ? 'PC connecting — tap Connect in 2 seconds'
+              : `Relay error (${resp.status})`
+        );
+        return;
+      }
+      const phoneKeyHash = await sha256Base64Url(identity.publicKeySpki);
+      setSasCode(await computeSixDigitSas(pcKeyHash, phoneKeyHash));
+      setPendingPair({ pcId, deviceId: identity.deviceId, devicePublicKey: identity.publicKeySpki, relayUrl: targetOrigin });
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : 'Failed to connect.');
+    }
+  }
+
+  function resetUiState() {
+    setPairedPc(null);
+    setLinkStatus('idle');
+    setPage('home');
+    setCharacters([]);
+    setActiveCharId('female_girlfriend');
+    setLook('waves');
+    setAvatarOn(true);
+    setItems([]);
+    setMessages([]);
+    setRoutines([]);
+    setHistoryItems([]);
+    setInCall(false);
+    setSettingsOpen(false);
+    setMemoryOpen(false);
+  }
+
+  function disconnectRelay() {
+    if (reconnectRef.current) {
+      clearTimeout(reconnectRef.current);
+      reconnectRef.current = null;
+    }
+    if (wsRef.current) {
+      wsRef.current.onclose = null;
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    if (pcRef.current) {
+      pcRef.current.close();
+      pcRef.current = null;
+    }
+    ctrlRef.current = null;
+    filesRef.current = null;
+  }
+
+  async function connectRelay(pc: PairedPcRecord) {
+    disconnectRelay();
+    const savedPc = await idbGet<PairedPcRecord>('paired_pc');
+    if (!savedPc || savedPc.pcId !== pc.pcId) return;
+    setLinkStatus('connecting');
+    const identity = await getOrCreateDeviceIdentity();
+    const wsBase = pc.relayUrl.replace(/^http(s?):/, 'ws$1:');
+    const ws = new WebSocket(`${wsBase}/v1/pc/${encodeURIComponent(pc.pcId)}/ws?role=phone&deviceId=${encodeURIComponent(identity.deviceId)}`);
+    wsRef.current = ws;
+    ws.onmessage = async (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.type === 'auth.challenge') {
+        const sig = await signWithDeviceKey(identity.keyPair.privateKey, `phone:${identity.deviceId}:${msg.nonce}`);
+        ws.send(JSON.stringify({ type: 'auth.response', nonce: msg.nonce, signature: sig }));
+      } else if (msg.type === 'presence') {
+        if (msg.role && msg.role !== 'pc') return;
+        const online = Boolean(msg.online);
+        setLinkStatus(online ? 'ready' : 'offline');
+        if (online) {
+          setStatusError('');
+          sendCtrl('hello', { role: 'phone', protocolVersion: 1, capabilities: ['voice', 'files', 'sync', 'automations'] });
+          sendCtrl('character.list', {});
+          sendCtrl('sync.pull', { sinceRev: 0 });
+          sendCtrl('history.list', {});
+          sendCtrl('automations.list', {});
+        }
+      } else if (msg.type === 'relay.ctrl' && msg.raw) {
+        handleIncomingCtrl(JSON.parse(String(msg.raw)));
+      } else if (msg.type === 'device.revoked') {
+        disconnectRelay();
+        const curPc = await idbGet<PairedPcRecord>('paired_pc');
+        if (curPc && curPc.pcId === pc.pcId) {
+          await idbClearAll();
+        }
+        resetUiState();
+        setStatusError('This phone was removed from your PC');
+      } else if (msg.type === 'signal.answer' && pcRef.current) {
+        await pcRef.current.setRemoteDescription({ type: 'answer', sdp: msg.sdp }).catch(() => {});
+      } else if (msg.type === 'signal.ice' && pcRef.current && msg.candidate) {
+        await pcRef.current.addIceCandidate(msg.candidate).catch(() => {});
+      }
+    };
+    ws.onclose = () => {
+      setLinkStatus('offline');
+      reconnectRef.current = window.setTimeout(() => connectRelay(pc), 4000);
+    };
+  }
+
+  async function startPeerConnection(ws: WebSocket, privKey: CryptoKey) {
+    const peer = new RTCPeerConnection({
+      iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }],
+    });
+    pcRef.current = peer;
+    peer.addTransceiver('audio', { direction: 'sendrecv' });
+    const ctrl = peer.createDataChannel('ctrl', { ordered: true });
+    const files = peer.createDataChannel('files', { ordered: true });
+    ctrlRef.current = ctrl;
+    filesRef.current = files;
+    ctrl.onmessage = (ev) => handleIncomingCtrl(JSON.parse(String(ev.data)));
+    peer.onicecandidate = (ev) => {
+      if (ev.candidate && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'signal.ice', candidate: ev.candidate }));
+    };
+    const offer = await peer.createOffer();
+    await peer.setLocalDescription(offer);
+    const sig = await signWithDeviceKey(privKey, offer.sdp || '');
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'signal.offer', sdp: offer.sdp, sig }));
+  }
+
+  function stopCallVoicePipeline() {
+    inCallRef.current = false;
+    aiSpeakingRef.current = false;
+    discardNextRecordingRef.current = true;
+    if (unmuteEchoTimerRef.current) {
+      clearTimeout(unmuteEchoTimerRef.current);
+      unmuteEchoTimerRef.current = null;
+    }
+    if (vadTimerRef.current) {
+      clearInterval(vadTimerRef.current);
+      vadTimerRef.current = null;
+    }
+    try {
+      if (mediaRecRef.current && mediaRecRef.current.state !== 'inactive') mediaRecRef.current.stop();
+    } catch {}
+    mediaRecRef.current = null;
+    try { speechRecRef.current?.abort?.(); } catch {}
+    speechRecRef.current = null;
+    try { micStreamRef.current?.getTracks().forEach((t) => t.stop()); } catch {}
+    micStreamRef.current = null;
+    try { audioCtxRef.current?.close(); } catch {}
+    audioCtxRef.current = null;
+    try { playbackSourceRef.current?.stop(); } catch {}
+    playbackSourceRef.current = null;
+    try { playbackCtxRef.current?.close(); } catch {}
+    playbackCtxRef.current = null;
+    try { activeAudioElRef.current?.pause(); } catch {}
+    try { window.speechSynthesis?.cancel(); } catch {}
+  }
+
+  function startSpeechRecognitionLoop(onFallbackToVad: () => void) {
+    const win = window as unknown as {
+      SpeechRecognition?: new () => Record<string, any>;
+      webkitSpeechRecognition?: new () => Record<string, any>;
+    };
+    const SR = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SR) {
+      onFallbackToVad();
+      return;
+    }
+    const launch = () => {
+      if (!inCallRef.current || mutedRef.current || aiSpeakingRef.current) return;
+      try {
+        const rec = new SR();
+        speechRecRef.current = rec;
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.lang = navigator.language || 'en-US';
+        rec.onresult = (ev: any) => {
+          if (!inCallRef.current || mutedRef.current || aiSpeakingRef.current || Date.now() < suppressVadUntilRef.current) return;
+          let interim = '';
+          let finalText = '';
+          for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
+            const tr = ev.results[i][0]?.transcript || '';
+            if (ev.results[i].isFinal) finalText += tr;
+            else interim += tr;
+          }
+          if (interim.trim()) setCaption(interim.trim());
+          if (finalText.trim()) {
+            const clean = finalText.trim();
+            suppressVadUntilRef.current = Date.now() + 1400;
+            try {
+              if (mediaRecRef.current && mediaRecRef.current.state !== 'inactive') mediaRecRef.current.stop();
+            } catch {}
+            setCaption(clean);
+            setCallState('thinking');
+            sendCallTurnRef.current({ text: clean });
+          }
+        };
+        rec.onerror = (ev: any) => {
+          const errCode = String(ev?.error || '');
+          if (errCode !== 'no-speech' && errCode !== 'aborted') {
+            speechRecRef.current = null;
+          }
+          onFallbackToVad();
+        };
+        rec.onend = () => {
+          if (inCallRef.current && !mutedRef.current && !aiSpeakingRef.current && speechRecRef.current === rec) {
+            window.setTimeout(launch, 250);
+          }
+        };
+        rec.start();
+      } catch {
+        onFallbackToVad();
+      }
+    };
+    launch();
+  }
+
+  function startCallVoicePipeline(stream: MediaStream) {
+    micStreamRef.current = stream;
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new AudioCtx();
+    audioCtxRef.current = ctx;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    const src = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    src.connect(analyser);
+    const buf = new Uint8Array(analyser.fftSize);
+
+    // Always enable adaptive RMS VAD + MediaRecorder backup so voice calls capture
+    // speech reliably even when Web SpeechRecognition stalls or returns no-speech.
+    let vadActive = true;
+    let noiseFloor = 0.004;
+    let recordingChunks: Blob[] = [];
+    let speechStartedAt = 0;
+    let lastVoiceAt = 0;
+
+    const enableVad = () => {
+      vadActive = true;
+    };
+
+    vadTimerRef.current = window.setInterval(() => {
+      if (!inCallRef.current) return;
+      analyser.getByteTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i += 1) {
+        const v = (buf[i] - 128) / 128;
+        sum += v * v;
+      }
+      const rms = Math.sqrt(sum / buf.length);
+      if (!mediaRecRef.current && rms < 0.03) {
+        noiseFloor = Math.min(0.018, noiseFloor * 0.94 + rms * 0.06);
+      }
+      if (!aiSpeakingRef.current) setAudioLevel(mutedRef.current ? 0 : Math.min(1, rms * 6));
+
+      if (!vadActive || mutedRef.current || aiSpeakingRef.current || typeof MediaRecorder === 'undefined') return;
+      const now = Date.now();
+      const speechThreshold = Math.max(0.012, noiseFloor * 2.4);
+      if (rms > speechThreshold) {
+        lastVoiceAt = now;
+        if (!mediaRecRef.current && now >= suppressVadUntilRef.current) {
+          try {
+            recordingChunks = [];
+            speechStartedAt = now;
+            const mr = new MediaRecorder(stream);
+            mediaRecRef.current = mr;
+            mr.ondataavailable = (ev) => { if (ev.data.size > 0) recordingChunks.push(ev.data); };
+            mr.onstop = async () => {
+              const recorded = recordingChunks;
+              recordingChunks = [];
+              mediaRecRef.current = null;
+              if (discardNextRecordingRef.current) {
+                discardNextRecordingRef.current = false;
+                return;
+              }
+              if (!inCallRef.current || mutedRef.current || aiSpeakingRef.current || recorded.length === 0) return;
+              // Allow any pending SpeechRecognition final transcript 280ms to claim the utterance cleanly.
+              await new Promise((r) => window.setTimeout(r, 280));
+              if (!inCallRef.current || mutedRef.current || aiSpeakingRef.current || Date.now() < suppressVadUntilRef.current) return;
+              const rawMime = (mr.mimeType || 'audio/webm').split(';')[0].trim();
+              const blob = new Blob(recorded, { type: rawMime || 'audio/webm' });
+              if (blob.size < 900) return;
+              setCallState('thinking');
+              setCaption('Listening processed…');
+              const b64 = await blobToBase64(blob);
+              sendCallTurnRef.current({ audioBase64: b64, audioMime: rawMime || 'audio/webm' });
+            };
+            mr.start();
+            setCaption('Hearing you…');
+          } catch {}
+        }
+      } else if (mediaRecRef.current && (now - lastVoiceAt > 900 || now - speechStartedAt > 12000)) {
+        try { mediaRecRef.current.stop(); } catch {}
+      }
+    }, 80);
+
+    startSpeechRecognitionLoop(enableVad);
+  }
+
+  function playSpokenReply(text: string, audioBase64: string, mimeType: string) {
+    if (unmuteEchoTimerRef.current) {
+      clearTimeout(unmuteEchoTimerRef.current);
+      unmuteEchoTimerRef.current = null;
+    }
+    aiSpeakingRef.current = true;
+    suppressVadUntilRef.current = Date.now() + 60_000;
+    // Mute microphone tracks & discard any in-progress capture so ARIAL never hears its own voice.
+    try { micStreamRef.current?.getAudioTracks().forEach((t) => { t.enabled = false; }); } catch {}
+    try { speechRecRef.current?.abort?.(); } catch {}
+    speechRecRef.current = null;
+    try {
+      if (mediaRecRef.current && mediaRecRef.current.state !== 'inactive') {
+        discardNextRecordingRef.current = true;
+        mediaRecRef.current.stop();
+      }
+    } catch {}
+    try { playbackSourceRef.current?.stop(); } catch {}
+    playbackSourceRef.current = null;
+    try { activeAudioElRef.current?.pause(); } catch {}
+    try { window.speechSynthesis?.cancel(); } catch {}
+    setCallState('speaking');
+    setAudioLevel(0.75);
+    if (text) setCaption(text);
+
+    const finishSpeaking = () => {
+      aiSpeakingRef.current = false;
+      playbackSourceRef.current = null;
+      suppressVadUntilRef.current = Date.now() + 650;
+      if (!inCallRef.current) return;
+      setCallState(mutedRef.current ? 'muted' : 'live');
+      setAudioLevel(0.12);
+      if (!mutedRef.current) {
+        unmuteEchoTimerRef.current = window.setTimeout(() => {
+          unmuteEchoTimerRef.current = null;
+          if (!inCallRef.current || mutedRef.current || aiSpeakingRef.current) return;
+          try { micStreamRef.current?.getAudioTracks().forEach((t) => { t.enabled = true; }); } catch {}
+          startSpeechRecognitionLoop(() => {});
+        }, 380);
+      }
+    };
+
+    const speakWithBrowserTts = () => {
+      if (text && typeof window !== 'undefined' && window.speechSynthesis) {
+        try {
+          const u = new SpeechSynthesisUtterance(text);
+          u.onend = finishSpeaking;
+          u.onerror = () => window.setTimeout(finishSpeaking, 1200);
+          window.speechSynthesis.speak(u);
+          return;
+        } catch {}
+      }
+      window.setTimeout(finishSpeaking, 1500);
+    };
+
+    if (audioBase64) {
+      try {
+        const bin = atob(audioBase64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+
+        // Prefer gesture-unlocked Web Audio AudioContext for reliable mobile playback
+        const pCtx = playbackCtxRef.current as AudioContext | null;
+        if (pCtx) {
+          (pCtx.state === 'suspended' ? pCtx.resume() : Promise.resolve())
+            .then(() => pCtx.decodeAudioData(bytes.buffer.slice(0)))
+            .then((decoded: AudioBuffer) => {
+              if (!inCallRef.current) { finishSpeaking(); return; }
+              const src = pCtx.createBufferSource();
+              src.buffer = decoded;
+              src.connect(pCtx.destination);
+              playbackSourceRef.current = src;
+              src.onended = finishSpeaking;
+              src.start(0);
+            })
+            .catch(() => {
+              const url = URL.createObjectURL(new Blob([bytes], { type: mimeType || 'audio/wav' }));
+              const el = activeAudioElRef.current || new Audio();
+              activeAudioElRef.current = el;
+              el.src = url;
+              el.onended = () => { URL.revokeObjectURL(url); finishSpeaking(); };
+              el.onerror = () => { URL.revokeObjectURL(url); speakWithBrowserTts(); };
+              el.play().catch(() => { URL.revokeObjectURL(url); speakWithBrowserTts(); });
+            });
+          return;
+        }
+
+        const url = URL.createObjectURL(new Blob([bytes], { type: mimeType || 'audio/wav' }));
+        const el = activeAudioElRef.current || new Audio();
+        activeAudioElRef.current = el;
+        el.src = url;
+        el.onended = () => {
+          URL.revokeObjectURL(url);
+          finishSpeaking();
+        };
+        el.onerror = () => {
+          URL.revokeObjectURL(url);
+          speakWithBrowserTts();
+        };
+        el.play().catch(() => {
+          URL.revokeObjectURL(url);
+          speakWithBrowserTts();
+        });
+        return;
+      } catch {}
+    }
+
+    speakWithBrowserTts();
+  }
+
+  sendCallTurnRef.current = (payload: Record<string, unknown>) => {
+    sendCtrl('call.turn', payload);
+  };
+
+  async function startCall(moveFromPc = false) {
+    try {
+      // Unlock playback AudioContext & HTMLAudioElement synchronously inside user gesture
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        const pCtx = playbackCtxRef.current || new AudioCtx();
+        playbackCtxRef.current = pCtx;
+        if (pCtx.state === 'suspended') pCtx.resume().catch(() => {});
+        try {
+          const silent = pCtx.createBuffer(1, 1, 22050);
+          const s = pCtx.createBufferSource();
+          s.buffer = silent;
+          s.connect(pCtx.destination);
+          s.start(0);
+        } catch {}
+      }
+      if (!activeAudioElRef.current) activeAudioElRef.current = new Audio();
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      const sender = pcRef.current?.getSenders().find((s) => s.track?.kind === 'audio' || !s.track);
+      if (sender && stream.getAudioTracks()[0]) await sender.replaceTrack(stream.getAudioTracks()[0]);
+      inCallRef.current = true;
+      mutedRef.current = false;
+      setCallSeconds(0);
+      setMuted(false);
+      setCallState('connecting');
+      setInCall(true);
+      setCaption('');
+      startCallVoicePipeline(stream);
+      sendCtrl('call.start', { moveFromPc });
+    } catch {
+      setStatusError('Microphone access is blocked. Allow it in your browser settings and try again.');
+    }
+  }
+
+  function endCall() {
+    stopCallVoicePipeline();
+    sendCtrl('call.end');
+    setInCall(false);
+    setCallState('idle');
+    setAudioLevel(0);
+  }
+
+  async function uploadFileToPc(file: File, isCamera = false): Promise<{ base64?: string; mime: string; name: string }> {
+    if (file.size > MAX_FILE_BYTES) throw new Error('Files can be up to 50 MB');
+    const prepared = isCamera ? await prepareCameraPhoto(file) : { blob: file, name: file.name, mime: file.type || 'application/octet-stream' };
+    const buf = await prepared.blob.arrayBuffer();
+    const sha = await sha256Hex(buf);
+    const transferId = crypto.randomUUID();
+    sendCtrl('file.offer', { transferId, name: prepared.name, size: buf.byteLength, mime: prepared.mime, sha256: sha });
+    if (filesRef.current?.readyState === 'open') {
+      const ctrl = new AbortController();
+      await sendFileInChunks(filesRef.current, transferId, buf, () => {}, ctrl.signal);
+      sendCtrl('file.complete', { transferId, sha256: sha });
+    } else if (wsRef.current?.readyState === WebSocket.OPEN) {
+      const bytes = new Uint8Array(buf);
+      const chunkBytes = 16 * 1024;
+      let seq = 0;
+      for (let off = 0; off < bytes.length; off += chunkBytes) {
+        const slice = bytes.subarray(off, Math.min(bytes.length, off + chunkBytes));
+        let bin = '';
+        for (let j = 0; j < slice.length; j++) bin += String.fromCharCode(slice[j]);
+        wsRef.current.send(JSON.stringify({ type: 'relay.file_chunk', transferId, seq: seq++, data: btoa(bin) }));
+      }
+      sendCtrl('file.complete', { transferId, sha256: sha });
+    }
+    let base64: string | undefined;
+    if (prepared.mime.startsWith('image/') && buf.byteLength <= 4 * 1024 * 1024) {
+      base64 = await blobToBase64(prepared.blob);
+    }
+    return { base64, mime: prepared.mime, name: prepared.name };
+  }
+
+  function pushItem(item: NoteItem) {
+    setItems((prev) => {
+      const exists = prev.some((x) => x.id === item.id);
+      const next = exists ? prev.map((x) => (x.id === item.id ? item : x)) : [item, ...prev];
+      const clean = next.filter((i) => !i.deleted_at);
+      idbSet('notes_cache', clean).catch(() => {});
+      return clean;
+    });
+    sendCtrl('sync.push', { items: [item] });
+  }
+
+  function deleteItemWithUndo(item: NoteItem) {
+    const tombstone: NoteItem = { ...item, deleted_at: Date.now(), updated_at: Date.now() };
+    pushItem(tombstone);
+    showUndo(`Deleted "${item.title || 'item'}"`, () => {
+      pushItem({ ...item, deleted_at: null, updated_at: Date.now() });
+    });
+  }
+
+  function toggleTodoWithUndo(todo: NoteItem) {
+    const nextDone = !todo.done;
+    pushItem({ ...todo, done: nextDone, updated_at: Date.now() });
+    if (nextDone) {
+      showUndo(`Completed "${todo.title}"`, () => {
+        pushItem({ ...todo, done: false, updated_at: Date.now() });
+      });
+    }
+  }
+
+  async function handleAddAttachments(files: FileList, kind: 'image' | 'document') {
+    const added: PendingAttachment[] = [];
+    for (const file of Array.from(files)) {
+      if (file.size > MAX_FILE_BYTES) {
+        setStatusError(`${file.name} exceeds 50 MB limit`);
+        continue;
+      }
+      added.push({
+        id: crypto.randomUUID(),
+        file,
+        name: file.name,
+        kind: file.type.startsWith('image/') || kind === 'image' ? 'image' : 'document',
+        mime: file.type || 'application/octet-stream',
+        preview: file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined,
+        state: 'ready',
+        progress: 0,
+      });
+    }
+    setPendingAttachments((prev) => [...prev, ...added].slice(0, 6));
+  }
+
+  async function handleSendChat(txt: string, files: PendingAttachment[]) {
+    const uploadedAttachments: Array<{ mime: string; base64?: string; name: string }> = [];
+    for (const att of files) {
+      setPendingAttachments((prev) =>
+        prev.map((x) => (x.id === att.id ? { ...x, state: 'uploading', progress: 45 } : x))
+      );
+      try {
+        const res = await uploadFileToPc(att.file, att.kind === 'image');
+        uploadedAttachments.push(res);
+      } catch (e) {
+        setStatusError(e instanceof Error ? e.message : 'File send failed');
+      }
+    }
+    setPendingAttachments([]);
+
+    const displayText = txt || (uploadedAttachments.length ? `Sent ${uploadedAttachments.map((a) => a.name).join(', ')}` : '');
+    setMessages((prev) => {
+      const next = [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: 'user' as const,
+          text: displayText,
+          attachmentNames: uploadedAttachments.map((a) => a.name),
+        },
+      ];
+      idbSet('last_chat', next).catch(() => {});
+      return next;
+    });
+
+    const ok = sendCtrl('chat.send', {
+      text: displayText,
+      attachments: uploadedAttachments.filter((a) => a.base64).map((a) => ({ mime: a.mime, base64: a.base64 })),
+    });
+    if (!ok) setStatusError('Your PC is offline. Open ARIAL on your PC first.');
+  }
+
+  function saveRoutine(r: RoutineItem) {
+    setRoutines((prev) => {
+      const exists = prev.some((x) => x.id === r.id);
+      const next = exists ? prev.map((x) => (x.id === r.id ? r : x)) : [r, ...prev];
+      idbSet('routines_cache', next).catch(() => {});
+      return next;
+    });
+    sendCtrl('automations.save', { item: r });
+  }
+
+  function deleteRoutine(id: string) {
+    setRoutines((prev) => {
+      const next = prev.filter((x) => x.id !== id);
+      idbSet('routines_cache', next).catch(() => {});
+      return next;
+    });
+    sendCtrl('automations.delete', { id });
+  }
+
+  const callLabel =
+    !pcOnline
+      ? linkStatus === 'connecting'
+        ? 'Connecting…'
+        : 'PC offline'
+      : charName.length <= 16
+        ? `Call ${charName}`
+        : 'Call';
+
+  const statusLine = !pairedPc
+    ? { dot: 'bg-j-cyan', text: 'Pair with your PC', hint: 'Open Settings → ARIAL Remote on your PC.' }
+    : linkStatus === 'ready'
+      ? { dot: 'bg-j-green', text: `${pairedPc.pcName} · Online`, hint: null }
+      : linkStatus === 'connecting'
+        ? { dot: 'bg-j-amber animate-pulse', text: 'Looking for your PC…', hint: null }
+        : { dot: 'bg-white/30', text: 'Your PC is offline', hint: 'Open ARIAL on your PC, then call.' };
+
+  const cleanPcName = pairedPc?.pcName || 'Windows PC';
+
+  return (
+    <>
+      <div className="relative flex min-h-full w-full flex-col bg-[#05090c] px-5 pb-safe pt-safe">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 bg-[radial-gradient(circle_at_50%_18%,rgba(0,229,255,0.06),transparent_60%)]"
+        />
+
+        {/* Top bar */}
+        <header className="relative z-10 flex h-14 shrink-0 items-center justify-between">
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(true)}
+            aria-label="Menu"
+            className="-ml-2 flex h-11 w-11 items-center justify-center rounded-full text-white/75 transition-colors active:bg-white/[0.08]"
+          >
+            <MenuIcon className="h-5 w-5" />
+          </button>
+
+          <div className="flex items-center gap-2">
+            {installPrompt && !isInstalled && (
+              <button
+                type="button"
+                onClick={async () => {
+                  await installPrompt.prompt();
+                  await installPrompt.userChoice;
+                }}
+                className="flex h-8 items-center rounded-full bg-j-cyan/15 px-3 text-[12px] font-semibold text-j-cyan ring-1 ring-j-cyan/30"
+              >
+                Install App
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setSettingsSection('all');
+                setSettingsOpen(true);
+              }}
+              aria-label="Settings"
+              className="-mr-2 flex h-11 w-11 items-center justify-center rounded-full text-white/75 transition-colors active:bg-white/[0.08]"
+            >
+              <SettingsIcon className="h-5 w-5" />
+            </button>
+          </div>
+        </header>
+
+        <div className="relative z-10 mx-auto flex min-h-[calc(100dvh-60px)] w-full max-w-md flex-1 flex-col justify-between pb-5">
+          {/* Hero: Centered Heading + pC status + Circuit-Node Diagram */}
+          <section className="flex flex-1 flex-col items-center justify-evenly gap-3 py-3 text-center">
+            <div className="flex flex-col items-center">
+              <h1
+                className={`font-display text-[32px] font-semibold uppercase leading-none tracking-[0.14em] ${
+                  pcOnline ? 'text-white' : 'text-white/60'
+                }`}
+              >
+                {charName}
+              </h1>
+
+              <div className="mt-2.5 flex flex-col items-center" role="status">
+                <p className="flex items-center gap-2 text-[13.5px] font-medium text-white/65">
+                  <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${statusLine.dot}`} />
+                  <span className="max-w-[17rem] truncate">{statusLine.text}</span>
+                </p>
+                {statusLine.hint && <p className="mt-1 text-[13px] leading-snug text-white/45">{statusLine.hint}</p>}
+              </div>
+            </div>
+
+            <CircuitHero
+              connected={pcOnline}
+              connecting={linkStatus === 'connecting'}
+              audioLevel={audioLevel}
+              hologramSrc={pairedPc && pcOnline ? hologramSrc : ''}
+              avatarEnabled={avatarOn}
+              onCall={pcOnline ? () => startCall(false) : null}
+              callLabel={callLabel}
+              onOpenSection={(sec) => {
+                if (sec === 'memory') {
+                  setMemoryOpen(true);
+                  return;
+                }
+                setSettingsSection(sec === 'character' ? 'character' : 'all');
+                setSettingsOpen(true);
+              }}
+            />
+
+            {statusError && (
+              <div className="w-full rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-[12.5px] text-amber-200">
+                {statusError}
+              </div>
+            )}
+          </section>
+
+          {!pairedPc ? (
+            <section className="flex shrink-0 flex-col gap-2.5 pb-2">
+              <input
+                value={pairInput}
+                onChange={(e) => setPairInput(e.target.value)}
+                placeholder="Paste pairing link from your PC…"
+                className="h-12 w-full rounded-full border border-white/15 bg-white/[0.06] px-5 text-[14px] text-white placeholder:text-white/35 focus:border-j-cyan/45 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => submitPairingFromUrl(pairInput)}
+                className="btn-ice h-[54px] w-full text-[16px]"
+              >
+                Connect Phone
+              </button>
+              {sasCode && (
+                <div className="glass-panel mt-1 border-j-cyan/40 p-4 text-center">
+                  <div className="micro-label">Confirm this 6-digit code on your PC</div>
+                  <div className="mt-1.5 font-mono text-[28px] font-bold tracking-[0.25em] text-j-cyan">{sasCode}</div>
+                </div>
+              )}
+            </section>
+          ) : (
+            <>
+              {/* Signature Call + Message CTA Row */}
+              <div className="flex shrink-0 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => startCall(false)}
+                  disabled={!pcOnline}
+                  className="btn-ice h-[56px] min-w-0 flex-[1.5] px-4 text-[16px]"
+                >
+                  {pcOnline && <PhoneIcon className="h-[18px] w-[18px] shrink-0" strokeWidth={2.3} />}
+                  <span className="truncate">{callLabel}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPage('chat')}
+                  aria-label={`Message ${charName}`}
+                  className="flex h-[56px] min-w-0 flex-1 items-center justify-center gap-2 rounded-full bg-white/[0.07] px-4 text-[16px] font-semibold text-white ring-1 ring-inset ring-white/[0.11] transition-transform duration-150 active:scale-[0.98]"
+                >
+                  <MessageSquareIcon className="h-[18px] w-[18px] shrink-0" strokeWidth={2.3} />
+                  <span className="truncate">Message</span>
+                </button>
+              </div>
+
+              {pcBusyPrompt && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPcBusyPrompt(false);
+                    startCall(true);
+                  }}
+                  className="mt-2.5 flex h-11 w-full items-center justify-center rounded-full border border-j-cyan/30 bg-j-cyan/10 text-[13.5px] font-medium text-j-cyan"
+                >
+                  Move active call from PC to phone
+                </button>
+              )}
+
+              {/* Exact 2-Column Bento Cards (UT To-do List & uC Notes) */}
+              <div className="mt-4 grid shrink-0 grid-cols-2 gap-2.5">
+                <div
+                  onClick={() => setPage('tasks')}
+                  className="glass-panel flex min-h-[clamp(136px,20dvh,220px)] cursor-pointer flex-col p-4 transition-colors active:bg-white/[0.07]"
+                >
+                  <div className="mb-3 flex items-center justify-between">
+                    <span className="micro-label">To-do List</span>
+                  </div>
+                  <div className="flex flex-1 flex-col gap-3 overflow-hidden">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-baseline gap-1.5">
+                        <span className="font-mono text-[22px] font-semibold leading-none text-white">
+                          {totalToday === 0 ? '0' : openTodos.length}
+                        </span>
+                        <span className="text-[12px] text-white/45">left</span>
+                      </div>
+                      <ChevronRightIcon size={15} className="text-white/30" />
+                    </div>
+                    <div className="h-[3px] w-full overflow-hidden rounded-full bg-white/[0.08]">
+                      <div
+                        className="h-full rounded-full bg-j-cyan transition-all duration-500"
+                        style={{ width: `${todoProgressPct}%` }}
+                      />
+                    </div>
+                    <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
+                      {totalToday > 0 && openTodos.length === 0 ? (
+                        <div className="flex flex-1 flex-col items-center justify-center gap-1.5 text-center">
+                          <CheckCircle2Icon size={18} className="text-j-cyan" />
+                          <span className="text-[13px] font-medium text-white/70">All done today</span>
+                        </div>
+                      ) : openTodos.length > 0 ? (
+                        <>
+                          {openTodos.slice(0, 3).map((t) => {
+                            const late = t.due_at !== null && startOfDay(new Date(t.due_at)) < todayStart;
+                            return (
+                              <div key={t.id} className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleTodoWithUndo(t);
+                                  }}
+                                  aria-label="Mark as done"
+                                  className="-m-1.5 shrink-0 p-1.5"
+                                >
+                                  <span className="flex h-[17px] w-[17px] items-center justify-center rounded-full border-[1.5px] border-white/30">
+                                    <CheckIcon size={9} strokeWidth={3.5} className="text-transparent" />
+                                  </span>
+                                </button>
+                                <span className="min-w-0 flex-1 truncate text-[13px] leading-snug text-white/80">
+                                  {t.title}
+                                </span>
+                                {late && <span className="shrink-0 text-[11px] font-semibold text-red-400">Late</span>}
+                              </div>
+                            );
+                          })}
+                          {openTodos.length > 3 && (
+                            <span className="pt-0.5 text-[12px] font-medium text-white/40">+{openTodos.length - 3} more</span>
+                          )}
+                        </>
+                      ) : (
+                        <div className="flex flex-1 flex-col items-center justify-center gap-1.5 text-center">
+                          <span className="text-[13px] font-medium text-white/50">Nothing for today</span>
+                          <span className="text-[12px] text-white/35">Tap to add a to-do</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  onClick={() => setPage('notes')}
+                  className="glass-panel flex min-h-[clamp(136px,20dvh,220px)] cursor-pointer flex-col p-4 transition-colors active:bg-white/[0.07]"
+                >
+                  <div className="mb-3 flex items-center justify-between">
+                    <span className="micro-label">Notes</span>
+                  </div>
+                  <div className="flex flex-1 flex-col gap-3 overflow-hidden">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-baseline gap-1.5">
+                        <span className="font-mono text-[22px] font-semibold leading-none text-white">{notes.length}</span>
+                        <span className="hidden text-[12px] text-white/45 min-[380px]:inline">
+                          {notes.length === 1 ? 'note' : 'notes'}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setEditingNote({
+                            id: crypto.randomUUID(),
+                            kind: 'note',
+                            title: '',
+                            body: '',
+                            due_at: null,
+                            done: false,
+                            updated_at: Date.now(),
+                            deleted_at: null,
+                            rev: 0,
+                            origin_device: pairedPc.deviceId,
+                          });
+                          setPage('note-editor');
+                        }}
+                        aria-label="New note"
+                        className="-my-1 flex h-8 shrink-0 items-center gap-1 rounded-full bg-j-cyan/10 pl-2.5 pr-3 text-[12px] font-semibold leading-none text-j-cyan transition-colors active:bg-j-cyan/20"
+                      >
+                        <PlusIcon size={13} strokeWidth={2.6} />
+                        New
+                      </button>
+                    </div>
+                    <div className="h-[3px] w-full rounded-full bg-white/[0.05]" />
+                    <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
+                      {notes.slice(0, 3).map((n) => (
+                        <div key={n.id} className="flex items-center gap-2">
+                          {n.pinned ? (
+                            <PinIcon size={11} className="shrink-0 text-white/55" />
+                          ) : (
+                            <span className="h-1 w-1 shrink-0 rounded-full bg-white/25" />
+                          )}
+                          <span className="min-w-0 flex-1 truncate text-[13px] leading-snug text-white/80">
+                            {noteTitle(n)}
+                          </span>
+                          <span className="shrink-0 text-[11px] text-white/35">{fmtRelTime(n.updated_at)}</span>
+                        </div>
+                      ))}
+                      {notes.length === 0 && (
+                        <div className="flex flex-1 flex-col items-center justify-center gap-1.5 text-center">
+                          <span className="text-[13px] font-medium text-white/50">Your notebook</span>
+                          <span className="text-[12px] text-white/35">Tap New to write an idea</span>
+                        </div>
+                      )}
+                      {notes.length > 3 && (
+                        <span className="flex items-center gap-0.5 pt-0.5 text-[12px] font-medium text-white/40">
+                          +{notes.length - 3} more
+                          <ChevronRightIcon size={12} />
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Subpages */}
+      {page === 'chat' && (
+        <ChatPage
+          charName={charName}
+          pcOnline={pcOnline}
+          toolStatus={toolStatus}
+          messages={messages}
+          historyItems={historyItems}
+          pendingAttachments={pendingAttachments}
+          onBack={() => setPage('home')}
+          onStartCall={() => startCall(false)}
+          onNewChat={() => {
+            setMessages([]);
+            sendCtrl('history.new');
+          }}
+          onLoadHistory={(id) => sendCtrl('history.get', { conversationId: id })}
+          onSendMessage={handleSendChat}
+          onAddAttachments={handleAddAttachments}
+          onRemoveAttachment={(id) => setPendingAttachments((p) => p.filter((x) => x.id !== id))}
+        />
+      )}
+
+      {page === 'tasks' && pairedPc && (
+        <TasksPage
+          todos={todos}
+          deviceId={pairedPc.deviceId}
+          onBack={() => setPage('home')}
+          onSaveTodo={pushItem}
+          onToggleTodo={toggleTodoWithUndo}
+          onDeleteTodo={deleteItemWithUndo}
+        />
+      )}
+
+      {page === 'notes' && pairedPc && (
+        <NotesPage
+          notes={notes}
+          onBack={() => setPage('home')}
+          onNewNote={() => {
+            setEditingNote({
+              id: crypto.randomUUID(),
+              kind: 'note',
+              title: '',
+              body: '',
+              due_at: null,
+              done: false,
+              updated_at: Date.now(),
+              deleted_at: null,
+              rev: 0,
+              origin_device: pairedPc.deviceId,
+            });
+            setPage('note-editor');
+          }}
+          onOpenNote={(n) => {
+            setEditingNote(n);
+            setPage('note-editor');
+          }}
+        />
+      )}
+
+      {page === 'note-editor' && editingNote && (
+        <NoteEditorPage
+          note={editingNote}
+          onBack={() => setPage('notes')}
+          onSave={(updated) => {
+            setEditingNote(updated);
+            pushItem(updated);
+          }}
+          onDelete={deleteItemWithUndo}
+        />
+      )}
+
+      {page === 'routines' && (
+        <AutomationsPage
+          routines={routines}
+          onBack={() => setPage('home')}
+          onSaveRoutine={saveRoutine}
+          onDeleteRoutine={deleteRoutine}
+        />
+      )}
+
+      {/* Call Screen Overlay */}
+      <CallOverlay
+        open={inCall}
+        charName={charName}
+        pcOnline={pcOnline}
+        callState={callState}
+        muted={muted}
+        audioRoute={audioRoute}
+        audioLevel={audioLevel}
+        caption={caption}
+        callSeconds={callSeconds}
+        hologramSrc={hologramSrc}
+        avatarEnabled={avatarOn}
+        onToggleMute={() => {
+          const next = !muted;
+          mutedRef.current = next;
+          micStreamRef.current?.getAudioTracks().forEach((t) => { t.enabled = !next; });
+          if (next) {
+            try { speechRecRef.current?.abort?.(); } catch {}
+          } else if (!aiSpeakingRef.current) {
+            startSpeechRecognitionLoop(() => {});
+          }
+          setMuted(next);
+          sendCtrl('call.mute', { muted: next });
+          setCallState(next ? 'muted' : 'live');
+        }}
+        onSelectAudioRoute={setAudioRoute}
+        onEndCall={endCall}
+        onCallAgain={() => startCall(false)}
+        onSendPhoto={async (file, noteText) => {
+          setCallState('thinking');
+          setCaption('Looking at your photo…');
+          const uploaded = await uploadFileToPc(file, true);
+          sendCtrl('call.turn', {
+            text: noteText.trim() || 'What am I showing you in this photo?',
+            attachments: uploaded.base64 ? [{ mime: uploaded.mime, base64: uploaded.base64 }] : [],
+          });
+        }}
+      />
+
+      {/* Sidebar & Sheets */}
+      <Sidebar
+        open={sidebarOpen}
+        page={page}
+        pcName={cleanPcName}
+        pcOnline={pcOnline}
+        installPrompt={installPrompt}
+        isInstalled={isInstalled}
+        onClose={() => setSidebarOpen(false)}
+        onNavigate={setPage}
+        onOpenSettings={() => {
+          setSettingsSection('all');
+          setSettingsOpen(true);
+        }}
+        onOpenHowCallsWork={() => setHowCallsOpen(true)}
+        onInstallApp={async () => {
+          if (installPrompt) {
+            await installPrompt.prompt();
+            await installPrompt.userChoice;
+          }
+        }}
+      />
+
+      <MemorySheet
+        open={memoryOpen}
+        charName={charName}
+        canCall={pcOnline && !inCall}
+        onCall={() => {
+          setMemoryOpen(false);
+          startCall(false);
+        }}
+        onClose={() => setMemoryOpen(false)}
+      />
+
+      <SettingsDialog
+        open={settingsOpen}
+        section={settingsSection}
+        pcName={cleanPcName}
+        pcOnline={pcOnline}
+        paired={Boolean(pairedPc)}
+        characters={characters}
+        activeCharId={activeCharId}
+        look={look}
+        avatarOn={avatarOn}
+        notifStatus={notifStatus}
+        onSelectChar={(id) => {
+          setActiveCharId(id);
+          idbSet('char_cache', { characters, activeCharId: id, look }).catch(() => {});
+          sendCtrl('character.set', { characterId: id });
+        }}
+        onSetLook={(lk) => {
+          setLook(lk);
+          idbSet('char_cache', { characters, activeCharId, look: lk }).catch(() => {});
+        }}
+        onToggleAvatar={() => {
+          const next = !avatarOn;
+          setAvatarOn(next);
+          sendCtrl('avatar.set', { enabled: next });
+        }}
+        onRequestNotifications={async () => {
+          if (typeof Notification !== 'undefined') setNotifStatus(await Notification.requestPermission());
+        }}
+        onUnpair={async () => {
+          disconnectRelay();
+          await idbClearAll();
+          resetUiState();
+        }}
+        onClose={() => setSettingsOpen(false)}
+      />
+
+      <HowCallsWorkSheet open={howCallsOpen} charName={charName} onClose={() => setHowCallsOpen(false)} />
+
+      <ConfirmActionModal
+        req={confirmReq}
+        onRespond={(approved) => {
+          if (confirmReq) sendCtrl('confirm.response', { confirmId: confirmReq.confirmId, approved });
+          setConfirmReq(null);
+        }}
+      />
+
+      <UndoToast
+        undo={undoToast}
+        onRun={() => {
+          undoToast?.undo();
+          setUndoToast(null);
+        }}
+        onDismiss={() => setUndoToast(null)}
+      />
+    </>
+  );
+}
