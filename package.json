@@ -1,0 +1,46 @@
+{
+  "name": "arial",
+  "productName": "ARIAL",
+  "version": "3.1.28",
+  "description": "ARIAL OS Gen 1 - Your 100% free desktop AI companion and remote assistant.",
+  "author": "Alfaaz Khan",
+  "homepage": "https://github.com/alfaazkhanofficial/Arial",
+  "repository": "https://github.com/alfaazkhanofficial/Arial",
+  "main": "electron/main.js",
+  "license": "MIT",
+  "type": "commonjs",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --enable-logging",
+    "start:bytenode": "electron electron/main.bytenode.js",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder --win",
+    "dist:portable": "electron-builder --win portable",
+    "dist:nsis": "electron-builder --win nsis",
+    "release:manifest": "node scripts/generate-release-manifest.js",
+    "test": "node --test electron/services/file-memory/store.test.js tests/arial-identity.test.js tests/remote-server.test.js tests/arial-updater.test.js"
+  },
+  "dependencies": {
+    "@google/genai": "^1.41.0",
+    "@jitsi/robotjs": "^0.6.21",
+    "axios": "^1.13.6",
+    "better-sqlite3": "12.11.1",
+    "bytenode": "^1.5.7",
+    "dotenv": "^17.2.3",
+    "electron-updater": "^6.8.3",
+    "exceljs": "^4.4.0",
+    "js-yaml": "^4.3.2",
+    "mammoth": "^1.11.0",
+    "mime-types": "^3.0.2",
+    "open": "^11.0.0",
+    "pdf-parse": "^2.4.5",
+    "qrcode": "^1.5.4",
+    "screenshot-desktop": "^1.15.3",
+    "systeminformation": "^5.31.1",
+    "ws": "^8.21.3"
+  },
+  "devDependencies": {
+    "electron": "^34.0.0",
+    "electron-builder": "^26.18.0"
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "arial-remote",
+  "main": "src/index.js",
+  "compatibility_date": "2025-05-01",
+  "workers_dev": true,
+  "assets": {
+    "directory": "../../apps/remote-pwa/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/health", "/v1/*"]
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "PC_RELAY", "class_name": "PcRelay" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["PcRelay"] }
+  ]
+}

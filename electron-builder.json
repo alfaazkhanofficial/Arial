@@ -1,0 +1,63 @@
+{
+    "appId":  "com.arial.app",
+    "productName":  "ARIAL",
+    "directories":  {
+                        "output":  "release"
+                    },
+    "files":  [
+                  "electron/**/*",
+                  "desktop/**/*",
+                  "packages/**/*",
+                  "services/free-relay/**/*",
+                  "dist/**/*",
+                  "node_modules/**/*",
+                  "package.json"
+              ],
+    "extraResources":  [
+                           {
+                               "from":  "resources",
+                               "to":  ".",
+                               "filter":  [
+                                              "**/*"
+                                          ]
+                           }
+                       ],
+    "win":  {
+                "target":  [
+                               {
+                                   "target":  "nsis",
+                                   "arch":  [
+                                                "x64"
+                                            ]
+                               },
+                               {
+                                   "target":  "portable",
+                                   "arch":  [
+                                                "x64"
+                                            ]
+                               }
+                           ],
+                "icon":  "resources/arial-icon.ico"
+            },
+    "nsis":  {
+                 "artifactName":  "ARIAL-Setup-${version}.${ext}",
+                 "oneClick":  false,
+                 "allowToChangeInstallationDirectory":  true,
+                 "createDesktopShortcut":  true,
+                 "createStartMenuShortcut":  true,
+                 "shortcutName":  "ARIAL",
+                 "installerIcon":  "resources/arial-icon.ico",
+                 "uninstallerIcon":  "resources/arial-icon.ico",
+                 "installerHeaderIcon":  "resources/arial-icon.ico",
+                 "runAfterFinish":  true
+             },
+    "portable":  {
+                     "artifactName":  "ARIAL-Portable-${version}.exe"
+                 },
+    "publish":  [
+                    {
+                        "provider":  "generic",
+                        "url":  "https://github.com/alfaazkhanofficial/Arial/releases/latest/download"
+                    }
+                ]
+}

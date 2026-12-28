@@ -1,0 +1,611 @@
+
+// ==============================================================================
+// ARIAL - Main Process (Clean Reconstructed Source)
+// ==============================================================================
+
+const { app, BrowserWindow, ipcMain, screen, nativeImage, shell, Tray, Menu, safeStorage } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const http = require('http');
+
+app.name = 'ARIAL';
+
+const bootLog = path.join(process.env.APPDATA || '', 'stonic_gen3', 'app_boot.log');
+try { fs.appendFileSync(bootLog, '[BOOT] ' + new Date().toISOString() + ' PID=' + process.pid + ' App loaded from ' + __dirname + '\n'); } catch (_) {}
+
+// Global uncaught exception and unhandled rejection hooks
+process.on('uncaughtException', (err) => {
+  const errMsg = '[ERROR] ' + new Date().toISOString() + ' PID=' + process.pid + ' Uncaught Exception: ' + (err && err.stack ? err.stack : err) + '\n';
+  try { fs.appendFileSync(bootLog, errMsg); } catch (_) {}
+  console.error('[UNCAUGHT_EXCEPTION]', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  const errMsg = '[ERROR] ' + new Date().toISOString() + ' PID=' + process.pid + ' Unhandled Rejection: ' + (reason && reason.stack ? reason.stack : reason) + '\n';
+  try { fs.appendFileSync(bootLog, errMsg); } catch (_) {}
+  console.error('[UNHANDLED_REJECTION]', reason);
+});
+
+const isDryRun = process.argv.includes('--dry-run') || process.argv.includes('--test-boot') || process.env.ANIA_DRY_RUN === '1' || process.env.STONIC_DRY_RUN === '1';
+
+// Bootstrap & Paths
+const { ensureStonicDirectories, getStonicBootstrapDir } = require('./main/bootstrap/stonic-bootstrap');
+const { createPaths } = require('./main/shared/paths');
+const { createStaticHandler } = require('./services/static-server');
+
+// IPC & Domain Handlers
+const {
+  registerDomainHandlers,
+  setMainWindow,
+  setComputerManager,
+  setAwarenessManager,
+  setMemoryService,
+  setFaceLockManager,
+  setVoiceBetaManager,
+  setFileMemoryService,
+  setSubAgentManager,
+  setGestureControl,
+  setDesktopPresence,
+  setPushToTalk,
+  setRemoteServer,
+  setRemoteCoordinator,
+} = require('./main/ipc/index');
+
+// Core Services & Managers
+const { MemoryService } = require('./services/memory/service');
+const { FileMemoryService } = require('./services/file-memory/service');
+const { VoiceBetaManager } = require('./services/voice-beta-manager');
+const { ComputerManager } = require('./services/computer-manager');
+const { FaceLockManager } = require('./services/facelock-manager');
+const { AwarenessManager } = require('./services/awareness-manager');
+const { SubAgentManager } = require('./services/sub-agent-manager');
+const { PushToTalk } = require('./services/push-to-talk');
+const { DesktopPresence } = require('./services/desktop-presence');
+const { GestureControl } = require('./services/gesture-control');
+const { RemoteServer } = require('./services/remote-server');
+const { ArialRemoteCoordinator } = require('../desktop/remote');
+
+let mainWindow = null;
+let appTray = null;
+let productionServer = null;
+let productionPort = 5173;
+let faceLockManager = null;
+let pushToTalk = null;
+let desktopPresence = null;
+let gestureControl = null;
+let subAgentManager = null;
+let voiceBetaManager = null;
+let computerManager = null;
+let awarenessManager = null;
+let remoteServer = null;
+let remoteCoordinator = null;
+
+/**
+ * Resolve the media/videos directory where tutorial videos live.
+ */
+function getMediaDir() {
+  const candidatePaths = [
+    path.join(process.resourcesPath || '', 'videos'),
+    path.join(__dirname, '../resources/videos'),
+    path.join(__dirname, '../../resources/videos'),
+    path.join(__dirname, '../dist/videos'),
+    path.join(__dirname, '../videos'),
+    path.join(__dirname, '../../videos'),
+    path.join(process.cwd(), 'videos'),
+    path.join(process.cwd(), 'installer'),
+  ];
+  for (const p of candidatePaths) {
+    if (fs.existsSync(p)) return p;
+  }
+  return path.join(__dirname, '../dist/videos');
+}
+
+/**
+ * Helper to load pages into auxiliary windows (overlay, HUD, etc.)
+ */
+function loadAuxPage(win, query = '', label = 'Page') {
+  if (!win || win.isDestroyed()) return;
+  const isDev = process.env.NODE_ENV === 'development';
+  const url = isDev ? `http://localhost:5173${query}` : `http://127.0.0.1:${productionPort}${query}`;
+  win.loadURL(url);
+}
+
+/**
+ * Start the local HTTP production server to serve the SPA renderer.
+ */
+function startProductionServer() {
+  return new Promise((resolve, reject) => {
+    const distPath = path.join(__dirname, '../dist');
+    const handler = createStaticHandler({ distPath, getMediaDir });
+    const server = http.createServer(handler);
+    const PREFERRED_PORT = 5173;
+
+    server.once('error', (err) => {
+      if (err.code === 'EADDRINUSE') {
+        console.warn(`[ARIAL] Preferred port ${PREFERRED_PORT} in use, picking available port...`);
+        server.listen(0, '127.0.0.1', () => {
+          const addr = server.address();
+          productionPort = addr.port;
+          console.log(`[ARIAL] Local production server active at http://127.0.0.1:${productionPort}`);
+          try { fs.appendFileSync(bootLog, '[BOOT] ' + new Date().toISOString() + ' PID=' + process.pid + ' Production server active at http://127.0.0.1:' + productionPort + '\n'); } catch (_) {}
+          productionServer = server;
+          resolve(productionPort);
+        });
+      } else {
+        console.error('[ARIAL] Failed to start production server:', err);
+        reject(err);
+      }
+    });
+
+    server.listen(PREFERRED_PORT, '127.0.0.1', () => {
+      const addr = server.address();
+      productionPort = addr.port;
+      console.log(`[ARIAL] Local production server active at http://127.0.0.1:${productionPort}`);
+      try { fs.appendFileSync(bootLog, '[BOOT] ' + new Date().toISOString() + ' PID=' + process.pid + ' Production server active at http://127.0.0.1:' + productionPort + '\n'); } catch (_) {}
+      productionServer = server;
+      resolve(productionPort);
+    });
+  });
+}
+
+/**
+ * Setup system tray icon and tooltip.
+ */
+function setupTray(iconPath) {
+  try {
+    if (appTray) {
+      appTray.setToolTip('ARIAL');
+      return appTray;
+    }
+    if (fs.existsSync(iconPath)) {
+      let trayImage = nativeImage.createFromPath(iconPath);
+      if (!trayImage.isEmpty()) {
+        trayImage = trayImage.resize({ width: 16, height: 16 });
+      }
+      appTray = new Tray(trayImage);
+      appTray.setToolTip('ARIAL');
+      const contextMenu = Menu.buildFromTemplate([
+        { label: 'Open ARIAL', click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } } },
+        { type: 'separator' },
+        { label: 'Quit', click: () => { app.quit(); } }
+      ]);
+      appTray.setContextMenu(contextMenu);
+      appTray.on('click', () => {
+        if (mainWindow) {
+          if (mainWindow.isVisible()) {
+            mainWindow.focus();
+          } else {
+            mainWindow.show();
+          }
+        }
+      });
+    }
+  } catch (trayErr) {
+    console.warn('[ARIAL] Tray initialization note:', trayErr.message);
+  }
+  return appTray;
+}
+
+/**
+ * Create the primary application BrowserWindow.
+ */
+async function createWindow() {
+  const cursorPoint = screen.getCursorScreenPoint();
+  const currentDisplay = screen.getDisplayNearestPoint(cursorPoint);
+  const { width: workWidth, height: workHeight } = currentDisplay.workAreaSize;
+
+  const initialWidth = Math.min(1360, Math.max(1024, Math.floor(workWidth * 0.88)));
+  const initialHeight = Math.min(900, Math.max(680, Math.floor(workHeight * 0.88)));
+
+  let logoPath = path.join(__dirname, '../dist/logo.png');
+  if (!fs.existsSync(logoPath)) {
+    logoPath = path.join(__dirname, '../resources/public/logo.png');
+  }
+
+  mainWindow = new BrowserWindow({
+    title: 'ARIAL',
+    width: initialWidth,
+    height: initialHeight,
+    minWidth: 900,
+    minHeight: 600,
+    frame: false,
+    titleBarStyle: 'hidden',
+    titleBarOverlay: {
+      color: '#00000000',
+      symbolColor: '#8c8c8c',
+      height: 38,
+    },
+    backgroundColor: '#000000',
+    autoHideMenuBar: true,
+    show: false,
+    icon: fs.existsSync(logoPath) ? nativeImage.createFromPath(logoPath) : undefined,
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      preload: path.join(__dirname, 'preload.js'),
+      devTools: true,
+      webviewTag: true,
+      webSecurity: true,
+    },
+  });
+
+  mainWindow.setTitle('ARIAL');
+  setupTray(logoPath);
+
+  setMainWindow(mainWindow);
+  if (faceLockManager?.setWindow) faceLockManager.setWindow(mainWindow);
+  if (pushToTalk?.setWindow) pushToTalk.setWindow(mainWindow);
+  if (desktopPresence?.attachMainWindow) desktopPresence.attachMainWindow(mainWindow);
+  if (gestureControl?.setWindow) gestureControl.setWindow(mainWindow);
+
+  mainWindow.webContents.on('console-message', (_event, level, message, line, sourceId) => {
+    const text = '[RENDERER-CONSOLE:' + level + '] ' + message + ' (' + sourceId + ':' + line + ')\n';
+    try { fs.appendFileSync(bootLog, text); } catch (_) {}
+    console.log(text.trim());
+  });
+
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+    const errText = '[ERROR] ' + new Date().toISOString() + ' PID=' + process.pid + ' WebContents failed to load: ' + errorDescription + ' (' + errorCode + ') at ' + validatedURL + '\n';
+    try { fs.appendFileSync(bootLog, errText); } catch (_) {}
+    console.error(errText);
+  });
+
+  // Ready to show event
+  mainWindow.once('ready-to-show', () => {
+    try { fs.appendFileSync(bootLog, '[BOOT] ' + new Date().toISOString() + ' PID=' + process.pid + ' Main window ready-to-show event fired.\n'); } catch (_) {}
+    mainWindow.show();
+    console.log(`[ARIAL] Main window displayed with title '${mainWindow.getTitle()}'.`);
+
+    if (isDryRun) {
+      try { fs.appendFileSync(bootLog, '[BOOT] ' + new Date().toISOString() + ' PID=' + process.pid + ' Dry-run boot test passed successfully with title \'' + mainWindow.getTitle() + '\'. Exiting cleanly.\n'); } catch (_) {}
+      console.log(`[ARIAL] Dry-run boot test passed successfully with title '${mainWindow.getTitle()}'.`);
+      setTimeout(() => {
+        app.exit(0);
+      }, 1000);
+    }
+  });
+
+  // Load URL
+  const isDev = process.env.NODE_ENV === 'development';
+  if (isDev) {
+    console.log('[ARIAL] Development mode: loading http://localhost:5173');
+    mainWindow.loadURL('http://localhost:5173');
+  } else {
+    try {
+      await startProductionServer();
+      mainWindow.loadURL(`http://127.0.0.1:${productionPort}`);
+    } catch (e) {
+      console.error('[ARIAL] Production server failed, falling back to direct file load:', e);
+      mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+    }
+  }
+
+  // Handle external navigation safely
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('https:') || url.startsWith('http:')) {
+      shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+    setMainWindow(null);
+    if (faceLockManager?.setWindow) faceLockManager.setWindow(null);
+    if (pushToTalk?.setWindow) pushToTalk.setWindow(null);
+    if (gestureControl?.setWindow) gestureControl.setWindow(null);
+  });
+}
+
+// ==============================================================================
+// App Lifecycle
+// ==============================================================================
+
+app.whenReady().then(async () => {
+  console.log('[ARIAL] Application initializing...');
+  try { fs.appendFileSync(bootLog, '[BOOT] ' + new Date().toISOString() + ' PID=' + process.pid + ' Application initializing...\n'); } catch (_) {}
+
+  // 1. Initialize user documents & bootstrap files (Documents/Stonic Data)
+  const dataDir = ensureStonicDirectories(app);
+  console.log('[ARIAL] Data root initialized:', dataDir);
+
+  const userDataDir = app.getPath('userData');
+
+  // 2. Instantiate core service managers
+  try {
+    const runtimePaths = createPaths(app);
+    const memoryService = new MemoryService({ rootDir: userDataDir, ownerKey: 'default' });
+    const fileMemoryService = new FileMemoryService({ rootDir: userDataDir, ownerProvider: () => 'default' });
+    const voiceBetaMgr = new VoiceBetaManager({
+      userDataDir,
+      getAppGeminiKey: () => {
+        try {
+          const keyStore = require('./services/key-store');
+          const res = keyStore.readKey(runtimePaths.getSecretKeyPath(), ['apiKey', 'geminiKey', 'key']);
+          return (res && res.saved && typeof res.value === 'string' && res.value.trim()) ? res.value.trim() : (process.env.GEMINI_API_KEY || '');
+        } catch (_) {
+          return process.env.GEMINI_API_KEY || '';
+        }
+      },
+      getAppOpenRouterKey: () => {
+        try {
+          const keyStore = require('./services/key-store');
+          const res = keyStore.readKey(runtimePaths.getOpenRouterKeyPath(), ['apiKey', 'openrouterKey', 'openrouterApiKey', 'key']);
+          return (res && res.saved && typeof res.value === 'string' && res.value.trim()) ? res.value.trim() : (process.env.OPENROUTER_API_KEY || '');
+        } catch (_) {
+          return process.env.OPENROUTER_API_KEY || '';
+        }
+      },
+    });
+    voiceBetaManager = voiceBetaMgr;
+    computerManager = new ComputerManager({ prewarm: false });
+    faceLockManager = new FaceLockManager({ userDataDir });
+    awarenessManager = new AwarenessManager({ userDataDir });
+    subAgentManager = new SubAgentManager({ userDataDir });
+
+    try {
+      pushToTalk = new PushToTalk({ userDataDir, isLocked: () => faceLockManager?.isLocked?.() || false });
+      pushToTalk.registerIpc();
+      console.log('[ARIAL] PushToTalk registered.');
+    } catch (pttErr) {
+      console.warn('[ARIAL] PushToTalk registration note:', pttErr.message);
+    }
+
+    try {
+      desktopPresence = new DesktopPresence({
+        userDataDir,
+        loadPage: loadAuxPage,
+        isLocked: () => faceLockManager?.isLocked?.() || false,
+      });
+      desktopPresence.registerIpc();
+      console.log('[ARIAL] DesktopPresence registered.');
+    } catch (presErr) {
+      console.warn('[ARIAL] DesktopPresence registration note:', presErr.message);
+    }
+
+    try {
+      gestureControl = new GestureControl({
+        userDataDir,
+        loadPage: loadAuxPage,
+        isLocked: () => faceLockManager?.isLocked?.() || false,
+      });
+      gestureControl.registerIpc();
+      console.log('[ARIAL] GestureControl registered.');
+    } catch (gestErr) {
+      console.warn('[ARIAL] GestureControl registration note:', gestErr.message);
+    }
+
+    setMemoryService(memoryService);
+    setFileMemoryService(fileMemoryService);
+    setVoiceBetaManager(voiceBetaManager);
+    setComputerManager(computerManager);
+    setFaceLockManager(faceLockManager);
+    setAwarenessManager(awarenessManager);
+    setSubAgentManager(subAgentManager);
+    setGestureControl(gestureControl);
+    setDesktopPresence(desktopPresence);
+    setPushToTalk(pushToTalk);
+
+    try {
+      const paths = require('./main/shared/paths');
+      const keyStore = require('./services/key-store');
+      const activeCharSvc = require('./services/active-character');
+      remoteServer = new RemoteServer({
+        userDataDir,
+        getMainWindow: () => mainWindow,
+        getComputerManager: () => computerManager,
+        getVoiceBetaManager: () => voiceBetaManager,
+        getVoiceProfile: () => voiceBetaManager?.getRemoteVoiceProfile?.() || null,
+        getFileMemoryService: () => fileMemoryService,
+        getActiveCharacter: () => activeCharSvc.getActiveCharacter(),
+        setActiveCharacter: (p) => activeCharSvc.setActiveCharacter(p),
+        getConfiguredProviders: () => {
+          const keyStore = require('./services/key-store');
+          const secretPath = runtimePaths.getSecretKeyPath();
+          const geminiRes = keyStore.readKey(secretPath, ['apiKey', 'geminiKey', 'key']);
+          const nvidiaRes = keyStore.readKey(secretPath, ['nvidiaKey', 'nvidiaApiKey']);
+          const orRes = keyStore.readKey(runtimePaths.getOpenRouterKeyPath(), ['apiKey', 'openrouterKey', 'openrouterApiKey', 'key']);
+          const antRes = keyStore.readKey(runtimePaths.getAnthropicKeyPath(), ['apiKey', 'anthropicKey', 'anthropicApiKey', 'key']);
+          const oaiRes = keyStore.readKey(runtimePaths.getOpenAIKeyPath(), ['apiKey', 'openaiKey', 'openaiApiKey', 'key']);
+          const groqRes = keyStore.readKey(runtimePaths.getGroqKeyPath(), ['apiKey', 'groqKey', 'groqApiKey', 'key']);
+          const providers = [];
+          const geminiKey = geminiRes.saved && geminiRes.value ? geminiRes.value : (process.env.GEMINI_API_KEY || '');
+          const nvidiaKey = nvidiaRes.saved && nvidiaRes.value ? nvidiaRes.value : (process.env.NVIDIA_API_KEY || '');
+          const openrouterKey = orRes.saved && orRes.value ? orRes.value : (process.env.OPENROUTER_API_KEY || '');
+          const anthropicKey = antRes.saved && antRes.value ? antRes.value : (process.env.ANTHROPIC_API_KEY || '');
+          const openaiKey = oaiRes.saved && oaiRes.value ? oaiRes.value : (process.env.OPENAI_API_KEY || '');
+          const groqKey = groqRes.saved && groqRes.value ? groqRes.value : (process.env.GROQ_API_KEY || '');
+          if (geminiKey) providers.push('Google Gemini');
+          if (nvidiaKey) providers.push('NVIDIA');
+          if (openrouterKey) providers.push('OpenRouter');
+          if (anthropicKey) providers.push('Anthropic Claude');
+          if (openaiKey) providers.push('OpenAI');
+          if (groqKey) providers.push('Groq');
+          return { providers, geminiKey, nvidiaKey, openrouterKey, anthropicKey, openaiKey, groqKey, activeModel: 'gemini-3.5-flash-lite' };
+        },
+        onStatusChange: async () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            try {
+              const { buildRemoteUiStatus } = require('./main/ipc/remote-handlers');
+              const uiStatus = await buildRemoteUiStatus(remoteServer);
+              mainWindow.webContents.send('remote:status-changed', uiStatus);
+            } catch (_) {}
+          }
+        },
+      });
+      await remoteServer.start();
+      setRemoteServer(remoteServer);
+      if (voiceBetaManager) {
+        voiceBetaManager.onStateEvent = (payload) => remoteServer?.syncDesktopAgentState?.(payload?.state, payload || {});
+        voiceBetaManager.onWorkEvent = (ev) => remoteServer?.syncDesktopWorkEvent?.(ev);
+      }
+      if (computerManager) {
+        computerManager.onEvent = (ev) => remoteServer?.syncDesktopComputerEvent?.(ev);
+      }
+      console.log(`[ARIAL] Remote companion server active at ${remoteServer.getPairingInfo().baseUrl}`);
+    } catch (remoteErr) {
+      console.warn('[ARIAL] Remote server startup note:', remoteErr.message);
+    }
+
+    try {
+      const activeCharSvc = require('./services/active-character');
+      const { createPcBrainRunner } = require('../desktop/remote/brain');
+      const { createPcVoiceSynthesizer } = require('../desktop/remote/tts');
+      const keyStore = require('./services/key-store');
+      const notifySyncChanged = (res) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('remote:sync-changed', res);
+        try {
+          for (const dev of remoteCoordinator?.pairing?.listDevices?.() || []) {
+            remoteCoordinator.sendToDevice(dev.deviceId, 'sync.changed', res);
+          }
+        } catch (_) {}
+      };
+      remoteCoordinator = new ArialRemoteCoordinator({
+        userDataDir,
+        safeStorage,
+        BrowserWindow,
+        ipcMain,
+        isFaceLocked: () => faceLockManager?.isLocked?.() || false,
+        runBrain: createPcBrainRunner({
+          paths: runtimePaths,
+          keyStore,
+          getFileMemoryService: () => fileMemoryService,
+          getComputerManager: () => computerManager,
+          getSubAgentManager: () => subAgentManager,
+          getSyncStore: () => remoteCoordinator?.sync || null,
+          onSyncChanged: notifySyncChanged,
+          isFaceLocked: () => faceLockManager?.isLocked?.() || false,
+        }),
+        synthesizeVoice: createPcVoiceSynthesizer({
+          paths: runtimePaths,
+          keyStore,
+          getVoiceProfile: () => voiceBetaManager?.getRemoteVoiceProfile?.(),
+        }),
+        onSyncChanged: (res) => {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('remote:sync-changed', res);
+        },
+        getCharacters: () => {
+          const active = activeCharSvc.getActiveCharacter?.() || {};
+          const list = Object.entries(activeCharSvc.KNOWN_CHARACTERS || {}).map(([id, c]) => ({ id, ...c }));
+          return { characters: list, activeCharacterId: active.characterId, look: active.look || 'waves' };
+        },
+        setCharacter: (id) => {
+          const updated = activeCharSvc.setActiveCharacter({ characterId: id });
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('active-character-changed', updated);
+          return updated;
+        },
+        isPcVoiceBusy: () => Boolean(voiceBetaManager?.isRunning?.()),
+      });
+      setRemoteCoordinator(remoteCoordinator);
+      const pushCloudStatus = () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('remote:cloud-status', {
+            enabled: remoteCoordinator.pairing.isRemoteEnabled(),
+            relayConnected: Boolean(remoteCoordinator.relay?.connected),
+            devices: remoteCoordinator.pairing.listDevices(),
+            pendingPair: remoteCoordinator.pairing.activeSession?.pendingRequest || null,
+          });
+        }
+      };
+      remoteCoordinator.relay.on('status', pushCloudStatus);
+      remoteCoordinator.relay.on('pair-request', pushCloudStatus);
+      remoteCoordinator.start();
+      app.once('before-quit', () => { try { remoteCoordinator?.stop?.(); } catch (_) {} });
+      console.log('[ARIAL] ARIAL Remote coordinator initialized.');
+    } catch (coordErr) {
+      console.warn('[ARIAL] ARIAL Remote coordinator note:', coordErr.message);
+    }
+
+    try {
+      const { ArialAutoUpdater } = require('./services/arial-updater');
+      const arialUpdater = new ArialAutoUpdater({
+        app,
+        ipcMain,
+        userDataDir,
+        getMainWindow: () => mainWindow,
+        teardownBeforeInstall: () => {
+          try { remoteServer?.stop?.(); } catch (_) {}
+          try { remoteCoordinator?.stop?.(); } catch (_) {}
+          try { voiceBetaManager?.shutdown?.(); } catch (_) {}
+          try { computerManager?.shutdown?.(); } catch (_) {}
+        },
+      });
+      arialUpdater.init();
+      app.once('before-quit', () => {
+        try { arialUpdater.stop?.(); } catch (_) {}
+      });
+      console.log('[ARIAL] Auto-updater initialized.');
+    } catch (updErr) {
+      console.warn('[ARIAL] Auto-updater note:', updErr.message);
+    }
+
+    console.log('[ARIAL] Core managers registered.');
+  } catch (err) {
+    console.warn('[ARIAL] Non-critical service initialization note:', err.message);
+  }
+
+  // 3. Register Domain IPC Handlers
+  registerDomainHandlers({ getMediaDir });
+  console.log('[ARIAL] IPC domain handlers registered.');
+  try { fs.appendFileSync(bootLog, '[BOOT] ' + new Date().toISOString() + ' PID=' + process.pid + ' Core managers & IPC domain handlers registered.\n'); } catch (_) {}
+
+  // 4. Create Main Application Window
+  await createWindow();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on('before-quit', () => {
+  if (appTray) {
+    try { appTray.destroy(); } catch (_) {}
+    appTray = null;
+  }
+  if (voiceBetaManager?.shutdown) {
+    try { voiceBetaManager.shutdown(); } catch (_) {}
+  }
+  if (computerManager?.shutdown) {
+    try { computerManager.shutdown(); } catch (_) {}
+  }
+  if (awarenessManager?.stop) {
+    try { awarenessManager.stop(); } catch (_) {}
+  }
+  if (remoteServer?.stop) {
+    try { remoteServer.stop(); } catch (_) {}
+  }
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    if (appTray) {
+      try { appTray.destroy(); } catch (_) {}
+      appTray = null;
+    }
+    if (voiceBetaManager?.shutdown) {
+      try { voiceBetaManager.shutdown(); } catch (_) {}
+    }
+    if (computerManager?.shutdown) {
+      try { computerManager.shutdown(); } catch (_) {}
+    }
+    if (awarenessManager?.stop) {
+      try { awarenessManager.stop(); } catch (_) {}
+    }
+    if (remoteServer?.stop) {
+      try { remoteServer.stop(); } catch (_) {}
+    }
+    if (pushToTalk?.shutdown) {
+      try { pushToTalk.shutdown(); } catch (_) {}
+    }
+    if (desktopPresence?.shutdown) {
+      try { desktopPresence.shutdown(); } catch (_) {}
+    }
+    if (gestureControl?.shutdown) {
+      try { gestureControl.shutdown(); } catch (_) {}
+    }
+    if (productionServer) {
+      productionServer.close();
+    }
+    app.quit();
+  }
+});

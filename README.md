@@ -1,81 +1,112 @@
-# ARIAL OS Gen 1
+# ARIAL — OS Gen 1
 
-**ARIAL** is a 100% free, local-first Windows AI desktop companion and mobile remote assistant created by **Alfaaz Khan**.  
-No sign-in, no subscriptions, and no paywalls — bring your own free API key (Google Gemini or OpenRouter) and everything runs directly on your machine.
+**ARIAL** is a 100% free, local-first Windows AI desktop companion and mobile remote assistant created by **Alfaaz Khan**. It combines a holographic desktop interface, real-time voice conversation, PC automation, persistent local memory, and a zero-cost cloud-relayed mobile PWA (**ARIAL Remote**).
 
-- **Releases & Auto-Updates:** https://github.com/alfaazkhanofficial/Arial/releases
-- **ARIAL Remote PWA (Fixed Mobile URL):** https://arial-remote.alfaazkhan3617.workers.dev
-
----
-
-## Key Features
-
-- **First-Run Onboarding Wizard (`ARIAL OS Gen 1`)**: Automatic hardware scan (`CPU`, `RAM`, `OS`, `Display`), companion persona selection, encrypted API key setup, and one-click ARIAL Remote activation.
-- **Voice Assistant & Live Calls**: Real-time desktop voice pipeline (`voice-runtime` + `stonic-voice`) plus mobile WebRTC / Cloudflare Relay voice calls with adaptive VAD, `gemini-3.8-flash-tts` / free Windows SAPI WAV synthesis, and camera photo understanding.
-- **PC Task & Screen Automation**: Executes Windows PowerShell/CMD actions (`shell-runner.js`), GUI mouse/keyboard automation (`computer-manager.js` with Gemini OpenAI-compat & OpenRouter support), persistent memory vault (`/memories/`), and live web search from both Desktop and ARIAL Remote.
-- **Bidirectional Cross-Sync (No Cloud Account Needed)**: To-do lists and Notes sync directly between ARIAL Desktop and ARIAL Remote over end-to-end encrypted SQLite (`remote_sync.db`) via the permanent Cloudflare Worker relay (`https://arial-remote.alfaazkhan3617.workers.dev`).
-- **Auto-Updater (`electron-updater`)**: Configured against `https://github.com/alfaazkhanofficial/Arial/releases/latest/download` with HTTPS enforcement and downgrade protection.
-- **Privacy & Biometric FaceLock**: DPAPI-encrypted local key storage (`key-store.js`) and webcam FaceLock gating for remote PC actions.
+- **Latest Release:** [GitHub Releases](https://github.com/alfaazkhanofficial/Arial/releases)
+- **Live ARIAL Remote PWA:** `https://arial-remote.alfaazkhan3617.workers.dev`
 
 ---
 
-## Quick Start (End Users)
+## Key Capabilities & Architecture
 
-1. Download the latest Windows installer (`ARIAL Setup *.exe`) or portable binary (`ARIAL-Portable-*.exe`) from:  
-   **https://github.com/alfaazkhanofficial/Arial/releases**
-2. Launch **ARIAL** and complete the **4-step Onboarding**:
-   - Enter your name and review your system scan.
-   - Choose a companion character (`Assistant`, `Girlfriend`, `Bestie`, `Jarvis`, `Mentor`, `Bro`).
-   - Paste a free **Google Gemini API key** from [Google AI Studio](https://aistudio.google.com/apikey) (and optionally an OpenRouter key).
-   - Enable **ARIAL Remote**.
-3. On your phone, open **Settings → ARIAL Remote** on your PC, scan the QR code, or install `https://arial-remote.alfaazkhan3617.workers.dev` to your Home Screen.
+### 1. Desktop Application (`electron/` & `dist/`)
+- **Holographic Workspace (`ARIAL Gen 1`):**
+  - **New Mode & Classic Mode:** Switch between real-time conversational voice mode and classic text/voice interaction, plus a compact **Floating** desktop bar.
+  - **First-Run Onboarding Wizard ([`dist/assets/arial-onboarding.js`](dist/assets/arial-onboarding.js)):** 4-step setup scanning system hardware, selecting a companion profile, configuring free BYOK API keys, and introducing ARIAL Remote.
+  - **10 Holographic Characters ([`electron/services/active-character.js`](electron/services/active-character.js)):** Includes `ARIAL` (`Aoede`), `Partner`, `Best Friend`, `Assistant`, `Listener`, `Soulmate`, `Jarvis` (`Charon`), `Boyfriend`, `Bro`, and `Mentor` with customizable visual looks (`waves`, `bob`, `silk`).
+  - **Visual Hub & Gesture Control:** Interactive visual generation and camera gesture triggers.
+  - **Awareness & Wake Triggers:** Optional desktop awareness, wake-word, double-clap detection, and global **Push-to-Talk** shortcut across any Windows app.
+  - **Face Lock (`electron/services/`):** Local-only webcam facial authentication (no photos uploaded or stored remotely) that locks sensitive PC execution until unlocked on the PC.
+  - **File Memory (`electron/services/file-memory/`):** Persistent local memory under `/memories` (`MEMORY.md` and structured notes) stored in the user's data directory.
+  - **Tutorials & AI Engine Guide ([`electron/main/ipc/tutorial-handlers.js`](electron/main/ipc/tutorial-handlers.js)):** Includes an AI-narrated 1280×720 motion-graphics guide hosted at `https://arial-remote.alfaazkhan3617.workers.dev/arial-ai-engine-guide.mp4` (with local fallback in `resources/videos/arial-ai-engine-guide.mp4`).
 
 ---
 
-## Development & Release Build
+### 2. Bring Your Own Free Keys (BYOK) & AI Engine
+ARIAL requires **no paid subscription** and stores API keys locally on the PC:
+- **Google Gemini:** Voice (`gemini-3.8-live`, `gemini-3.8-flash-tts`, `gemini-2.5-flash-preview-tts`), Brain (`gemini-3.5-flash-lite`, `gemini-3.8-flash`), Web Search, and Vision/Screen Automation.
+- **OpenRouter:** Screen control (`computer-manager.js`), awareness, and multi-model routing.
+- **Anthropic Claude:** Optional high-reasoning brain provider.
+- **Windows SAPI Offline Fallback ([`desktop/remote/tts.js`](desktop/remote/tts.js)):** Automatic gender-matched local `System.Speech` WAV synthesis whenever Gemini TTS quota is exhausted or offline.
 
-### Prerequisites
-- Node.js `>= 22`
-- Bundled/local runtimes in `resources/voice-runtime` and `resources/computer-runtime` (already included in workspace)
+---
 
-### Run Locally
+### 3. ARIAL Remote (`apps/remote-pwa/` & `desktop/remote/`)
+Control and talk to your PC from any Android or iOS phone as an installable PWA:
+- **Fixed Permanent Relay (`services/cf-relay/`):** Hosted free on Cloudflare Workers + Durable Objects (`PcRelay`) at `https://arial-remote.alfaazkhan3617.workers.dev`.
+- **Single-Use QR Pairing & ECDSA Identity:**
+  - PC generates a QR link (`https://arial-remote.alfaazkhan3617.workers.dev/pair#pc=...&s=...&k=...`) with HMAC verification and a 6-digit SAS confirmation code.
+  - Phone signs WebSocket challenges with a WebCrypto ECDSA P-256 keypair stored in IndexedDB.
+- **Real-Time Voice Calls & Camera Vision:**
+  - Adaptive RMS VAD + `SpeechRecognition` + `MediaRecorder` (`audio/webm`) capture.
+  - Hardware mic track gating & echo-tail cooldown (`380–650 ms`) prevent ARIAL Remote from listening or responding to its own speaker output.
+  - Gesture-unlocked Web Audio `AudioContext` playback for `call.audio` WAV responses over the WebSocket `relay.ctrl` channel.
+  - Camera photo capture & gallery upload directly during live calls or chat.
+- **Live PC Execution (`desktop/remote/brain.js`):**
+  - Multi-turn Gemini function calling for `run_pc_command` (PowerShell/CMD), `computer_screen_task` (GUI screen agent), `manage_todos_notes`, `manage_memory`, and `web_search`.
+- **Bidirectional Sync (`desktop/remote/sync-store.js`):**
+  - SQLite-backed (`better-sqlite3`) real-time sync for **To-do List**, **Notes** (including pinned/focus states), **Routines**, and **Chat History** between Desktop and Mobile.
+
+---
+
+### 4. Auto-Updater & Packaging (`electron-builder.json`, `scripts/`)
+- **Staged Auto-Updater (`electron-updater` + `resources/app-update.yml`):** Configured for `https://github.com/alfaazkhanofficial/Arial/releases/latest/download` with HTTPS enforcement and downgrade protection.
+- **Windows Installers (`release/`):**
+  - NSIS Setup (`ARIAL Setup <version>.exe` + `.blockmap`)
+  - Portable (`ARIAL-Portable-<version>.exe`)
+  - Release metadata (`latest.yml`, `latest-pc.json`, `SHA256SUMS.txt` via `npm run release:manifest`)
+
+---
+
+## Project Structure
+
+```text
+C:\ARIAL-REA
+├── apps/
+│   └── remote-pwa/           # React + TypeScript + Vite installable mobile PWA
+├── desktop/
+│   └── remote/               # PC coordinator, brain, TTS, pairing, sync-store, chat-bridge
+├── dist/                     # Desktop Electron renderer bundle, onboarding, & local assets
+├── docs/                     # Remote architecture, spec pack, and deployment docs
+├── electron/                 # Main process, preload, IPC handlers, & core services
+├── packages/
+│   └── protocol/             # Shared envelope validation & binary file-chunk framing
+├── resources/                # Packaged icons, updater config, voice sidecar, & media
+├── scripts/                  # Release manifest generator (SHA256SUMS, latest-pc.json)
+├── services/
+│   ├── cf-relay/             # Cloudflare Worker + Durable Object permanent relay
+│   └── free-relay/           # Standalone local/tunnel Node WebSocket relay fallback
+├── tests/                    # Unit & integration suites (identity, remote, updater, clone)
+├── electron-builder.json     # Windows NSIS & Portable packaging configuration
+└── package.json              # Scripts, dependencies, and app metadata
+```
+
+---
+
+## Development & Verification
+
+### Run Desktop App Locally
 ```powershell
 npm install
 npm start
 ```
 
-### Run Test Suites
+### Build & Deploy ARIAL Remote PWA + Cloudflare Relay
 ```powershell
-npm test
-node --test tests/arial-remote-clone.test.js
-```
-
-### Build Windows Installer & Release Manifest
-```powershell
-# 1. Build Remote PWA assets (if modified)
 cd apps/remote-pwa
 npm run build
-cd ../..
-
-# 2. Build Windows NSIS installer + Portable executable into release/
-npm run dist
-
-# 3. Generate SHA256SUMS.txt and latest-pc.json in release/
-npm run release:manifest
+cd ../../services/cf-relay
+npx wrangler deploy
 ```
 
-Upload the generated artifacts from `release/` (`ARIAL Setup *.exe`, `ARIAL-Portable-*.exe`, `latest.yml`, `*.blockmap`, `SHA256SUMS.txt`, `latest-pc.json`) to **https://github.com/alfaazkhanofficial/Arial/releases**.
+### Run Test Suites
+```powershell
+node --test tests/arial-remote-clone.test.js
+npm test
+```
 
----
-
-## Architecture Overview
-
-| Component | Path | Purpose |
-| --- | --- | --- |
-| Desktop Main Process | `electron/main.js` | Window lifecycle, IPC handlers, updaters, managers |
-| Preload Bridge | `electron/preload.js` | Strict context-isolated IPC allowlist |
-| Desktop UI & Onboarding | `dist/index.html`, `dist/assets/arial-onboarding.js` | Desktop HUD, Settings, Notes/Todos, Onboarding |
-| Remote Coordinator | `desktop/remote/` | E2EE pairing, `call.turn` voice/photo brain, WAV TTS, SQLite sync |
-| Remote PWA | `apps/remote-pwa/` | Installable mobile web app hosted on Cloudflare Workers |
-| Cloudflare Worker Relay | `services/cf-relay/` | Permanent free relay (`Durable Object` + static PWA assets) |
-| Auto-Updater | `electron/services/arial-updater.js`, `resources/app-update.yml` | GitHub Releases auto-update check & install |
+### Build Windows Installers & Release Manifest
+```powershell
+npm run dist
+npm run release:manifest
+```
