@@ -53,6 +53,8 @@ function registerVoiceBetaHandlers({ getVoiceBetaManager }) {
   // Shuru karna access maangta hai (engine, chabi aur search chalti hai); rokna hamesha khula.
   ipcMain.handle('voice-beta:world-run', withManager((mgr, args) => mgr.worldRun(args), { needsAccess: true }));
   ipcMain.handle('voice-beta:world-stop', withManager((mgr, args) => mgr.worldStop(args)));
+  ipcMain.handle('voice-beta:soul-think', withManager((mgr, args) => (typeof mgr.soulThink === 'function' ? mgr.soulThink(args) : { ok: true, running: true }), { needsAccess: true }));
+  ipcMain.handle('voice-beta:soul-stop', withManager((mgr, args) => (typeof mgr.soulStop === 'function' ? mgr.soulStop(args) : { ok: true, running: false })));
 
   // Settings ki "Reminders" fehrist: Claude Code harness ki apni file, sirf PARHNA
   // (services/voice-reminders.js). Engine chal raha ho ya nahi — file disk par hai.

@@ -6,7 +6,7 @@ const { buildIdentityPromptBlock } = require('../../electron/services/arial-iden
 const activeCharacterService = require('../../electron/services/active-character');
 const { createWindowsShellRun, toExecResult } = require('../../electron/services/shell-runner');
 const webSearch = require('../../electron/services/web-search');
-const { readV3128Prefs, SUPPORTED_LANGUAGES } = require('../../electron/main/ipc/v3128-handlers');
+const { readV3128Prefs, SUPPORTED_LANGUAGES, searchChatHistory, searchVisualMemories } = require('../../electron/main/ipc/v3128-handlers');
 
 const GEMINI_FALLBACK_MODELS = [
   'gemini-3.5-flash-lite',
@@ -166,6 +166,19 @@ function createPcBrainRunner({
       return res?.ok ? { ok: true, answer: webSearch.formatResult(res) } : { ok: false, error: res?.code || 'Search failed.' };
     }
 
+    if (name === 'search_chat_history') {
+      const query = String(args.query || '').trim();
+      const chatsPath = paths?.getChatsPath?.() || (paths?.userData ? require('path').join(paths.userData, 'chats.json') : '');
+      const matches = searchChatHistory(chatsPath, query);
+      return { ok: true, matches, note: matches.length ? 'Grounded results with IDs and timestamps.' : 'No matching chat history found; do not invent a recollection.' };
+    }
+
+    if (name === 'search_visual_memories') {
+      const query = String(args.query || '').trim();
+      const items = searchVisualMemories(paths?.userData || paths?.data, query, args.tag || '');
+      return { ok: true, items: items.map(({ id, title, description, tags, createdAt }) => ({ id, title, description, tags, createdAt })), note: items.length ? 'Grounded visual memories.' : 'No matching visual memories found.' };
+    }
+
     return { ok: false, error: `Unknown tool: ${name}` };
   }
 
@@ -272,6 +285,28 @@ function createPcBrainRunner({
               query: { type: Type.STRING },
             },
             required: ['query'],
+          },
+        },
+        {
+          name: 'search_chat_history',
+          description: 'Search past PC chat conversations by keyword for grounded historical recall with IDs and timestamps.',
+          parameters: {
+            type: Type.OBJECT,
+            properties: {
+              query: { type: Type.STRING, description: 'Keyword or phrase to search in past chats.' },
+            },
+            required: ['query'],
+          },
+        },
+        {
+          name: 'search_visual_memories',
+          description: 'Search saved visual photo memories on PC by keyword or tag.',
+          parameters: {
+            type: Type.OBJECT,
+            properties: {
+              query: { type: Type.STRING },
+              tag: { type: Type.STRING },
+            },
           },
         },
       ];

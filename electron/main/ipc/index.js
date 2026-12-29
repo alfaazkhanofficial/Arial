@@ -18,6 +18,11 @@ const { registerTutorialHandlers } = require('./tutorial-handlers');
 const { registerDesktopHandlers } = require('./desktop-handlers');
 const { registerRemoteHandlers } = require('./remote-handlers');
 const { registerV3128Handlers } = require('./v3128-handlers');
+const { registerChatHandlers } = require('./chat-handlers');
+const { registerVisualMemoryHandlers } = require('./visual-memory-handlers');
+const { registerVoiceIdHandlers } = require('./voice-id-handlers');
+const { registerLanguageAndStartupHandlers } = require('./language-startup-handlers');
+const { registerCinemaAndFilmHandlers } = require('./cinema-film-handlers');
 
 // Shared state for cross-module access (set by main.js after window creation)
 let _mainWindow = null;
@@ -93,6 +98,36 @@ function registerDomainHandlers({ getMediaDir } = {}) {
     registerV3128Handlers();
   } catch (err) {
     console.warn('[IPC] registerV3128Handlers error:', err?.message || err);
+  }
+
+  // Enhanced Chat History/Carry/Recall, Visual Memory (+Face ID), Voice ID, AI Language & Startup
+  for (const [label, fn] of [
+    ['registerChatHandlers', registerChatHandlers],
+    ['registerVisualMemoryHandlers', registerVisualMemoryHandlers],
+    ['registerVoiceIdHandlers', registerVoiceIdHandlers],
+    ['registerLanguageAndStartupHandlers', registerLanguageAndStartupHandlers],
+    ['registerCinemaAndFilmHandlers', () => registerCinemaAndFilmHandlers({ getMainWindow })],
+  ]) {
+    try {
+      fn();
+    } catch (err) {
+      console.warn(`[IPC] ${label} error:`, err?.message || err);
+    }
+  }
+
+  // Fallback compatibility handlers for v3.1.30 UI telemetry, partner-code, and presence ack channels
+  const { ipcMain: compatIpcMain } = require('electron');
+  for (const [ch, fn] of [
+    ['partner-code-check', async () => ({ ok: true, valid: false })],
+    ['partner-code-suggested', async () => ({ ok: true, code: null })],
+    ['telemetry:engine', async () => ({ ok: true })],
+    ['presence:drag', async (_ev, payload) => (_desktopPresence && typeof _desktopPresence.drag === 'function' ? _desktopPresence.drag(payload) : { ok: true })],
+    ['presence:layout-ack', async (_ev, payload) => (_desktopPresence && typeof _desktopPresence.layoutAck === 'function' ? _desktopPresence.layoutAck(payload) : { ok: true })],
+  ]) {
+    try {
+      compatIpcMain.removeHandler(ch);
+      compatIpcMain.handle(ch, fn);
+    } catch {}
   }
 
   // Media playback & control handlers

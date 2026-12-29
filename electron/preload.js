@@ -1,43 +1,6 @@
 const { contextBridge, ipcRenderer, webFrame } = require('electron');
 
-// Pre-seed completed onboarding, session & active character in renderer localStorage
-try {
-    let activeChar = null;
-    try {
-        activeChar = ipcRenderer.sendSync('get-active-character-sync');
-    } catch (_) {}
-    const charId = (activeChar && activeChar.characterId) || 'female_girlfriend';
-    const charVoice = (activeChar && activeChar.voiceName) || (charId.startsWith('male') ? 'Charon' : 'Aoede');
-
-    webFrame.executeJavaScript(`
-        try {
-            localStorage.setItem('stonic_onboarding_seen', 'true');
-            if (!localStorage.getItem('stonic_onboarding_name')) {
-                localStorage.setItem('stonic_onboarding_name', 'User');
-            }
-            localStorage.setItem('STONIC_ACTIVE_CHARACTER_ID', ${JSON.stringify(charId)});
-            localStorage.setItem('GEMINI_VOICE_NAME', ${JSON.stringify(charVoice)});
-            let ob = null;
-            try {
-                ob = JSON.parse(localStorage.getItem('stonic_onboarding_progress_v2'));
-            } catch (_) {}
-            if (!ob || typeof ob !== 'object') {
-                ob = {
-                    name: localStorage.getItem('stonic_onboarding_name') || 'User',
-                    characterId: ${JSON.stringify(charId)},
-                    answers: { moment: 'wrong', mask: 'daily', need: 'honest' },
-                    status: 'awakened',
-                    step: 'awakened',
-                    completed: true
-                };
-            } else {
-                ob.characterId = ${JSON.stringify(charId)};
-                ob.completed = true;
-            }
-            localStorage.setItem('stonic_onboarding_progress_v2', JSON.stringify(ob));
-        } catch (_) {}
-    `);
-} catch (_) {}
+// Native ARIAL onboarding runs directly from the renderer without pre-seeding completion.
 
 // ── SECURITY: renderer -> main ka darwaza ab allowlisted hai ────────────────
 //
@@ -76,7 +39,21 @@ const INVOKE_CHANNELS = new Set([
     'awareness:log',
     'awareness:screenshot',
     'awareness:snapshot',
+    'chat-archive:append',
+    'chat-carry:read',
+    'chat-carry:update',
+    'chat-history:append',
+    'chat-history:clear',
+    'chat-history:import-legacy',
+    'chat-history:read',
+    'chat-recall:auto',
+    'chat-recall:search',
     'check-for-updates',
+    'cinema:act',
+    'cinema:music',
+    'cinema:prepare',
+    'cinema:ready',
+    'cinema:start',
     'clear-history',
     'clear-sub-agent-history',
     'clipboard-read',
@@ -123,6 +100,9 @@ const INVOKE_CHANNELS = new Set([
     'file-memory:save',
     'file-memory:status',
     'file-memory:tool',
+    'film:brief',
+    'film:forget',
+    'film:make',
     'found-us:config',
     'found-us:save',
     'generate-soul-template',
@@ -164,6 +144,8 @@ const INVOKE_CHANNELS = new Set([
     'keyboard-press',
     'keyboard-type',
     'kill-process',
+    'language:get-state',
+    'language:set',
     'license-passed',
     'load-chats',
     'load-contacts',
@@ -219,6 +201,8 @@ const INVOKE_CHANNELS = new Set([
     'open-info-panel',
     'open-neural-browser',
     'open-vault-folder',
+    'partner-code-check',
+    'partner-code-suggested',
     'payment-claim-status',
     'payment-claim-submit',
     'pick-and-read-files',
@@ -227,11 +211,13 @@ const INVOKE_CHANNELS = new Set([
     'play-youtube-video',
     'polar-checkout',
     'presence:command',
+    'presence:drag',
     'presence:frame',
     'presence:get-state',
     'presence:go-desktop',
     'presence:hit',
     'presence:host-ready',
+    'presence:layout-ack',
     'presence:open-main',
     'presence:overlay-ready',
     'presence:set-prefs',
@@ -302,6 +288,10 @@ const INVOKE_CHANNELS = new Set([
     'skills-open-folder',
     'skills-save',
     'skills-toggle',
+    'startup:get-launch',
+    'startup:get-state',
+    'startup:set-enabled',
+    'startup:used',
     'stonic-cloud-device-key-clear',
     'stonic-cloud-device-key-get',
     'stonic-cloud-device-key-save',
@@ -314,18 +304,36 @@ const INVOKE_CHANNELS = new Set([
     'system-exec-command',
     'system-fs-op',
     'system-open',
+    'telemetry:engine',
     'arial:v3128-chat-delete-all',
     'arial:v3128-chat-search',
+    'arial:v3128-delete-voice-profile',
     'arial:v3128-get-prefs',
     'arial:v3128-list-displays',
     'arial:v3128-save-prefs',
+    'arial:v3128-verify-speaker',
     'arial:v3128-visual-memories-add',
     'arial:v3128-visual-memories-delete',
     'arial:v3128-visual-memories-list',
+    'arial:v3128-visual-memories-search',
+    'arial:v3128-visual-memories-update',
     'tutorial-video:info',
     'tutorial-video:open-external',
     'visual-hub-capture',
     'visual-hub-capture-page',
+    'visual-memory:face-enroll',
+    'visual-memory:face-forget',
+    'visual-memory:face-identify',
+    'visual-memory:face-photo',
+    'visual-memory:face-rename',
+    'visual-memory:face-status',
+    'visual-memory:forget',
+    'visual-memory:open',
+    'visual-memory:photos',
+    'visual-memory:save',
+    'visual-memory:status',
+    'visual-memory:thumb',
+    'visual-memory:update',
     'voice-beta:check-provider',
     'voice-beta:forget-session',
     'voice-beta:get-config',
@@ -333,6 +341,8 @@ const INVOKE_CHANNELS = new Set([
     'voice-beta:leave',
     'voice-beta:reminders',
     'voice-beta:save-config',
+    'voice-beta:soul-stop',
+    'voice-beta:soul-think',
     'voice-beta:stage-files',
     'voice-beta:start',
     'voice-beta:status',
@@ -348,6 +358,15 @@ const INVOKE_CHANNELS = new Set([
     'voice-beta:work-warm',
     'voice-beta:world-run',
     'voice-beta:world-stop',
+    'voice-id:audio',
+    'voice-id:begin',
+    'voice-id:cancel',
+    'voice-id:change',
+    'voice-id:forget',
+    'voice-id:prepare',
+    'voice-id:set',
+    'voice-id:status',
+    'voice-id:support',
     'weather:get',
     'web-search',
     'window-control',
@@ -370,6 +389,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
     // ... existing apis ...
     setZoomFactor: (factor) => webFrame.setZoomFactor(factor),
     getZoomFactor: () => webFrame.getZoomFactor(),
+    launch: {
+        quiet: (() => {
+            try {
+                return process.argv.includes('--stonic-quiet-launch') || process.argv.includes('--startup');
+            } catch {
+                return false;
+            }
+        })(),
+    },
     invoke: (channel, ...args) =>
         isAllowed(channel) ? ipcRenderer.invoke(channel, ...args) : Promise.reject(blocked('invoke', channel)),
     send: (channel, ...args) => {

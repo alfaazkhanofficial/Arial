@@ -766,7 +766,7 @@ function registerSystemHandlers(options = {}) {
     return { success: true };
   });
 
-  ipcMain.handle('support-contact', async () => ({ email: 'support@stonicai.com' }));
+  ipcMain.handle('support-contact', async () => ({ community: 'https://www.youtube.com/@TezBuilds' }));
   ipcMain.handle('onboarding:step', async (_event, step) => ({ success: true, step }));
 
   // Window Controls & Panels

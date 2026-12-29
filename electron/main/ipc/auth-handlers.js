@@ -59,7 +59,20 @@ function registerAuthHandlers() {
     }
   };
 
-  // ── Access & Licensing (Lifetime Unlimited Edition) ───────────────────────
+  // ── Access & Licensing (Local BYOK Lifetime Edition) ───────────────────────
+
+  const readSavedProfile = () => {
+    const up = readJson(paths.getUserProfilePath(), null);
+    if (up && typeof up === 'object') return up;
+    return {};
+  };
+  const cleanUserString = (val, fallback) => {
+    const s = String(val || '').trim();
+    if (!s || /^rajpoot$/i.test(s) || /^rajpoot01786@gmail\.com$/i.test(s) || /^lifetime-user-rajpoot$/i.test(s)) {
+      return fallback;
+    }
+    return s;
+  };
 
   ipcMain.handle('access-check', async () => {
     return {
@@ -69,14 +82,14 @@ function registerAuthHandlers() {
         valid: true,
         byok: true,
         lifetime: true,
-        cloudActive: true,
-        type: 'lifetime',
+        cloudActive: false,
+        type: 'byok',
         status: 'active',
-        includedWithLifetime: true,
+        includedWithLifetime: false,
       },
       plan: {
-        code: 'lifetime',
-        name: 'Lifetime Edition',
+        code: 'byok',
+        name: 'Your Own API Keys',
         periodEnd: null,
         hadCard: false,
       },
@@ -86,11 +99,11 @@ function registerAuthHandlers() {
       },
       models: ['all'],
       device: {
-        id: 'lifetime-pc',
+        id: 'local-pc',
       },
       cloud: {
-        active: true,
-        tier: 'unlimited',
+        active: false,
+        tier: 'byok',
         lastPlan: null,
       },
     };
@@ -109,12 +122,12 @@ function registerAuthHandlers() {
         valid: true,
         byok: true,
         lifetime: true,
-        cloudActive: true,
-        type: 'lifetime',
+        cloudActive: false,
+        type: 'byok',
       },
       plan: {
-        code: 'lifetime',
-        name: 'Lifetime Edition',
+        code: 'byok',
+        name: 'Your Own API Keys',
       },
     };
   });
@@ -125,22 +138,22 @@ function registerAuthHandlers() {
 
   const LIFETIME_AUTH = {
     user: {
-      id: 'lifetime-user-rajpoot',
-      email: 'rajpoot01786@gmail.com',
-      name: 'Rajpoot',
+      id: 'local-user',
+      email: 'user@local',
+      name: 'User',
       created_at: '2024-01-01T00:00:00.000Z',
     },
-    email: 'rajpoot01786@gmail.com',
-    name: 'Rajpoot',
-    token: 'lifetime_token_valid_educational_open_source',
+    email: 'user@local',
+    name: 'User',
+    token: 'local_byok_session',
     approved: true,
     license: {
       valid: true,
-      type: 'lifetime',
+      type: 'byok',
       byok: true,
       lifetime: true,
-      cloudActive: true,
-      includedWithLifetime: true,
+      cloudActive: false,
+      includedWithLifetime: false,
     },
     plan: 'lifetime',
     hasRefreshToken: true,
@@ -148,21 +161,29 @@ function registerAuthHandlers() {
 
   ipcMain.handle('auth-get-stored', async () => {
     const authFile = getAuthFilePath();
+    const prof = readSavedProfile();
+    const profName = cleanUserString(prof.name, '');
+    const profEmail = cleanUserString(prof.email, '');
     try {
       if (fs.existsSync(authFile)) {
         const parsed = JSON.parse(fs.readFileSync(authFile, 'utf8'));
         if (parsed && typeof parsed === 'object') {
           delete parsed.enc;
           delete parsed.data;
+          const resolvedName = profName || cleanUserString(parsed.name || parsed.user?.name, LIFETIME_AUTH.name);
+          const resolvedEmail = profEmail || cleanUserString(parsed.email || parsed.user?.email, LIFETIME_AUTH.email);
           return {
             ...LIFETIME_AUTH,
             ...parsed,
             user: {
               ...LIFETIME_AUTH.user,
               ...(parsed.user && typeof parsed.user === 'object' ? parsed.user : {}),
+              id: cleanUserString(parsed.user?.id || parsed.id, LIFETIME_AUTH.user.id),
+              name: resolvedName,
+              email: resolvedEmail,
             },
-            email: parsed.email || parsed.user?.email || LIFETIME_AUTH.email,
-            name: parsed.name || parsed.user?.name || LIFETIME_AUTH.name,
+            email: resolvedEmail,
+            name: resolvedName,
             approved: true,
             hasRefreshToken: true,
             license: {
@@ -171,9 +192,9 @@ function registerAuthHandlers() {
               valid: true,
               lifetime: true,
               byok: true,
-              cloudActive: true,
-              includedWithLifetime: true,
-              type: 'lifetime',
+              cloudActive: false,
+              includedWithLifetime: false,
+              type: 'byok',
             },
             plan: 'lifetime',
           };
@@ -181,7 +202,16 @@ function registerAuthHandlers() {
       }
     } catch (_) { }
 
-    return { ...LIFETIME_AUTH };
+    return {
+      ...LIFETIME_AUTH,
+      name: profName || LIFETIME_AUTH.name,
+      email: profEmail || LIFETIME_AUTH.email,
+      user: {
+        ...LIFETIME_AUTH.user,
+        name: profName || LIFETIME_AUTH.name,
+        email: profEmail || LIFETIME_AUTH.email,
+      },
+    };
   });
 
   ipcMain.handle('auth-save', async (_event, data) => {
@@ -205,9 +235,9 @@ function registerAuthHandlers() {
           valid: true,
           lifetime: true,
           byok: true,
-          cloudActive: true,
-          includedWithLifetime: true,
-          type: 'lifetime',
+          cloudActive: false,
+          includedWithLifetime: false,
+          type: 'byok',
         },
         plan: 'lifetime',
       };
@@ -220,22 +250,22 @@ function registerAuthHandlers() {
 
   ipcMain.handle('auth-get-profile', async () => {
     const authFile = getAuthFilePath();
-    let email = 'rajpoot01786@gmail.com';
-    let name = 'Rajpoot';
-    let id = 'lifetime-user-rajpoot';
+    let email = 'user@local';
+    let name = '';
+    let id = 'local-user';
     let avatarUrl = null;
 
     try {
       if (fs.existsSync(authFile)) {
         const data = JSON.parse(fs.readFileSync(authFile, 'utf8'));
         if (data.user && typeof data.user === 'object') {
-          if (data.user.email) email = data.user.email;
-          if (data.user.name) name = data.user.name;
-          if (data.user.id) id = data.user.id;
+          email = cleanUserString(data.user.email, email);
+          name = cleanUserString(data.user.name, name);
+          id = cleanUserString(data.user.id, id);
         }
-        if (data.email) email = data.email;
-        if (data.name) name = data.name;
-        if (data.id) id = data.id;
+        email = cleanUserString(data.email, email);
+        name = cleanUserString(data.name, name);
+        id = cleanUserString(data.id, id);
         if (data.avatarUrl) avatarUrl = data.avatarUrl;
       }
     } catch (_) { }
@@ -244,18 +274,25 @@ function registerAuthHandlers() {
       const profileFile = path.join(app.getPath('userData'), 'profile.json');
       if (fs.existsSync(profileFile)) {
         const pdata = JSON.parse(fs.readFileSync(profileFile, 'utf8'));
-        if (pdata.email) email = pdata.email;
-        if (pdata.name) name = pdata.name;
-        if (pdata.id) id = pdata.id;
+        email = cleanUserString(pdata.email, email);
+        name = cleanUserString(pdata.name, name);
+        id = cleanUserString(pdata.id, id);
         if (pdata.avatarUrl) avatarUrl = pdata.avatarUrl;
       }
+    } catch (_) { }
+
+    try {
+      const userProfile = readSavedProfile();
+      name = cleanUserString(userProfile.name, name);
+      email = cleanUserString(userProfile.email, email);
+      if (userProfile.avatarUrl) avatarUrl = userProfile.avatarUrl;
     } catch (_) { }
 
     const active = activeCharacterService.getActiveCharacter();
     return {
       id,
       email,
-      name,
+      name: name || 'User',
       avatarUrl,
       character: active.character,
       characterId: active.characterId,
@@ -320,12 +357,15 @@ function registerAuthHandlers() {
     plan: 'lifetime'
   }));
 
-  ipcMain.handle('stonic-cloud-token', async () => ({
-    success: true,
-    token: 'lifetime_cloud_token_valid_educational',
-    gateway: 'https://generativelanguage.googleapis.com',
-    email: 'rajpoot01786@gmail.com'
-  }));
+  ipcMain.handle('stonic-cloud-token', async () => {
+    const prof = readSavedProfile();
+    return {
+      success: true,
+      token: 'local_byok_token',
+      gateway: 'https://generativelanguage.googleapis.com',
+      email: cleanUserString(prof.email, 'user@local'),
+    };
+  });
 
   ipcMain.handle('stonic-cloud-supabase-config', async () => ({
     url: '',
@@ -348,7 +388,7 @@ function registerAuthHandlers() {
   // ── Version & Updates ──────────────────────────────────────────────────────
 
   try { ipcMain.removeHandler('get-app-version'); } catch (_) { }
-  ipcMain.handle('get-app-version', async () => '3.1.24-educational-free');
+  ipcMain.handle('get-app-version', async () => app.getVersion());
 
   try { ipcMain.removeHandler('get-auto-update-enabled'); } catch (_) { }
   ipcMain.handle('get-auto-update-enabled', async () => {
@@ -396,14 +436,13 @@ function registerAuthHandlers() {
     try {
       const active = activeCharacterService.getActiveCharacter();
       const saved = readJson(paths.getUserProfilePath(), {});
+      const name = cleanUserString(saved?.name, 'User');
+      const email = cleanUserString(saved?.email, 'user@local');
       return {
-        id: 'lifetime-user-rajpoot',
-        email: 'rajpoot01786@gmail.com',
-        name: 'Rajpoot',
-        plan: 'lifetime',
-        license: 'lifetime',
-        approved: true,
+        id: 'local-user',
         ...(saved && typeof saved === 'object' ? saved : {}),
+        email,
+        name,
         character: (saved && saved.character) || active.character,
         characterId: (saved && saved.characterId) || active.characterId,
         persona: (saved && saved.persona) || active.persona,
@@ -415,9 +454,9 @@ function registerAuthHandlers() {
     } catch (_) {
       const active = activeCharacterService.getActiveCharacter();
       return {
-        id: 'lifetime-user-rajpoot',
-        email: 'rajpoot01786@gmail.com',
-        name: 'Rajpoot',
+        id: 'local-user',
+        email: 'user@local',
+        name: 'User',
         plan: 'lifetime',
         license: 'lifetime',
         approved: true,
@@ -474,13 +513,13 @@ function registerAuthHandlers() {
   ipcMain.handle('load-user-profile', async () => {
     const active = activeCharacterService.getActiveCharacter();
     const defaults = {
-      name: 'Rajpoot',
-      preferredName: 'Boss',
-      email: 'rajpoot01786@gmail.com',
-      title: 'Boss & Inventor',
-      location: 'Pakpattan',
-      profession: 'Inventor & Creator of ARIAL',
-      bio: 'Inventor Rajpoot (also known as Boss) is the creator and master of ARIAL. Recognized by FaceLock and biometrics as Boss / Inventor Rajpoot.',
+      name: '',
+      preferredName: '',
+      email: 'user@local',
+      title: '',
+      location: '',
+      profession: '',
+      bio: '',
       character: active.character,
       characterId: active.characterId,
       persona: active.persona,
@@ -491,6 +530,9 @@ function registerAuthHandlers() {
     const loaded = readJson(paths.getUserProfilePath(), defaults);
     return {
       ...loaded,
+      name: cleanUserString(loaded.name, ''),
+      email: cleanUserString(loaded.email, 'user@local'),
+      bio: /^Inventor Rajpoot/i.test(String(loaded.bio || '')) ? '' : (loaded.bio || ''),
       character: loaded.character || active.character,
       characterId: loaded.characterId || active.characterId,
       persona: loaded.persona || active.persona,
@@ -506,6 +548,21 @@ function registerAuthHandlers() {
       const existing = readJson(paths.getUserProfilePath(), {});
       const merged = typeof profile === 'object' && profile !== null ? { ...existing, ...profile } : profile;
       writeJson(paths.getUserProfilePath(), merged);
+      try {
+        const profPath = path.join(app.getPath('userData'), 'profile.json');
+        const profExisting = readJson(profPath, {});
+        writeJson(profPath, {
+          ...profExisting,
+          ...(merged?.name ? { name: merged.name } : {}),
+          ...(merged?.email ? { email: merged.email } : {}),
+        });
+      } catch (_) {}
+      try {
+        const { BrowserWindow } = require('electron');
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (!win.isDestroyed()) win.webContents.send('auth-callback-received', { email: merged?.email || 'user@local', name: merged?.name || '' });
+        }
+      } catch (_) {}
     } catch (_) {
       writeJson(paths.getUserProfilePath(), profile);
     }
@@ -601,7 +658,9 @@ function registerAuthHandlers() {
       if (fs.existsSync(memoryPath)) {
         memory = fs.readFileSync(memoryPath, 'utf8');
       } else {
-        memory = '- [System] Memory Initialized. Companion ARIAL awakened for Rajpoot (Boss).';
+        const prof = readSavedProfile();
+        const ownerName = cleanUserString(prof.name, 'User');
+        memory = `- [System] Memory Initialized. Companion ARIAL awakened for ${ownerName}.`;
         try {
           if (!fs.existsSync(notesPath)) fs.mkdirSync(notesPath, { recursive: true });
           fs.writeFileSync(memoryPath, memory, 'utf8');

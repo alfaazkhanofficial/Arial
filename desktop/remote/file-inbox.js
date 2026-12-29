@@ -6,10 +6,16 @@ const path = require('path');
 
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_CHUNK_BYTES = 16 * 1024;
+const BLOCKED_EXTENSIONS = new Set(['.exe', '.bat', '.cmd', '.ps1', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.msi', '.scr', '.hta', '.com', '.pif', '.reg']);
 
 function sanitizeRemoteFilename(name) {
   const base = path.basename(String(name || 'upload.bin')).replace(/[^a-zA-Z0-9._-]/g, '_');
   return (!base || base === '.' || base === '..') ? 'upload.bin' : base;
+}
+
+function isBlockedAttachmentName(name) {
+  const ext = path.extname(String(name || '')).toLowerCase();
+  return BLOCKED_EXTENSIONS.has(ext);
 }
 
 function getDefaultInboxDir() {
@@ -29,6 +35,9 @@ class RemoteFileInbox {
     }
     fs.mkdirSync(this.inboxDir, { recursive: true });
     const safeName = sanitizeRemoteFilename(name);
+    if (isBlockedAttachmentName(safeName)) {
+      return { ok: false, reason: 'Executable attachments are not permitted' };
+    }
     const finalPath = path.resolve(this.inboxDir, `${Date.now()}-${safeName}`);
     if (!finalPath.startsWith(this.inboxDir + path.sep)) return { ok: false, reason: 'Invalid target path' };
     const partPath = `${finalPath}.part`;
@@ -47,7 +56,7 @@ class RemoteFileInbox {
     if (!tx) return { ok: false, reason: 'unknown_transfer' };
     if (seq !== tx.nextSeq) return { ok: false, reason: 'seq_mismatch', expectedSeq: tx.nextSeq };
     const buf = Buffer.isBuffer(dataBuf) ? dataBuf : Buffer.from(dataBuf);
-    if (buf.length > MAX_CHUNK_BYTES || tx.receivedBytes + buf.length > tx.size) {
+    if (buf.length > MAX_CHUNK_BYTES || tx.receivedBytes + buf.length > tx.size || tx.receivedBytes + buf.length > MAX_FILE_BYTES) {
       this.abort(transferId);
       return { ok: false, reason: 'size_exceeded' };
     }
@@ -81,6 +90,23 @@ class RemoteFileInbox {
     this.transfers.delete(transferId);
     return true;
   }
+
+  cleanupStale(maxAgeMs = 7 * 24 * 60 * 60 * 1000) {
+    if (!fs.existsSync(this.inboxDir)) return 0;
+    const cutoff = Date.now() - maxAgeMs;
+    let removed = 0;
+    for (const name of fs.readdirSync(this.inboxDir)) {
+      const full = path.join(this.inboxDir, name);
+      try {
+        const st = fs.statSync(full);
+        if (st.isFile() && st.mtimeMs < cutoff) {
+          fs.unlinkSync(full);
+          removed += 1;
+        }
+      } catch {}
+    }
+    return removed;
+  }
 }
 
-module.exports = { RemoteFileInbox, sanitizeRemoteFilename, getDefaultInboxDir, MAX_FILE_BYTES, MAX_CHUNK_BYTES };
+module.exports = { RemoteFileInbox, sanitizeRemoteFilename, isBlockedAttachmentName, getDefaultInboxDir, MAX_FILE_BYTES, MAX_CHUNK_BYTES };

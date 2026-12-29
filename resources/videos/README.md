@@ -28,7 +28,7 @@ bhi hai (`src/lib/bundled-media.ts`, `electron/main.js` → `registerMediaProtoc
   mono, 9.6 MB. Player: `src/components/modules/settings/TutorialGuideCard.tsx`; bahar ke player
   mein kholna: `electron/main/ipc/tutorial-handlers.js`. Ye file git MEIN hai (`.gitignore` ka
   istisna) taake har build mein jaye. Asal 1080p (126 MB, YouTube ke liye):
-  `Desktop\My Folders\All Stonic Ai Creatives\Tutorials\`. File ka naam badlo to handler ki
+  `Desktop\Content Hub\1 - Final Videos\2026-11 November [VIRAL MONTH]\2026-11-07 Stonic AI Engine Guide (tutorial).mp4`. File ka naam badlo to handler ki
   fehrist aur `config/tutorials.ts` dono badlo.
 
 Purana intro (`stonic start video.mp4`) 6 Oct 2026 ko naye onboarding ("First

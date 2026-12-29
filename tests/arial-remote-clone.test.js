@@ -124,11 +124,11 @@ test('Safety, FileInbox & SyncStore: enforces FaceLock, sanitizes paths, and kee
     const inbox = new RemoteFileInbox({ inboxDir: tmp });
     const data = Buffer.from('hello');
     const sha = crypto.createHash('sha256').update(data).digest('hex');
-    assert.equal(inbox.startOffer({ transferId: 't1', name: '..\\..\\evil.exe', size: data.length, mime: 'application/octet-stream', sha256: sha }).ok, true);
+    assert.equal(inbox.startOffer({ transferId: 't1', name: '..\\..\\report.pdf', size: data.length, mime: 'application/pdf', sha256: sha }).ok, true);
     assert.equal(inbox.writeChunk('t1', 0, data).ok, true);
     const done = inbox.complete('t1', sha);
     assert.equal(done.ok, true);
-    assert.equal(done.name, 'evil.exe');
+    assert.equal(done.name, 'report.pdf');
 
     const sync = new RemoteSyncStore({ dbPath: path.join(tmp, 'sync.db') });
     const now = Date.now();

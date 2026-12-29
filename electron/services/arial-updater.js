@@ -1,7 +1,56 @@
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+
+function canonicalManifestBytes(manifest = {}) {
+  const ordered = {
+    version: String(manifest.version || ''),
+    platform: String(manifest.platform || ''),
+    sha256: String(manifest.sha256 || '').toLowerCase(),
+    size: Number(manifest.size || 0),
+    keyId: String(manifest.keyId || ''),
+  };
+  return Buffer.from(JSON.stringify(ordered), 'utf8');
+}
+
+function verifySignedManifest({ manifest, signatureBase64, publicKeyPem, artifactPath, currentVersion = '0.0.0', expectedPlatform = 'win32' } = {}) {
+  if (!manifest || !signatureBase64 || !publicKeyPem) {
+    return { ok: false, reason: 'missing_signature_or_key' };
+  }
+  if (String(manifest.platform || '') !== expectedPlatform) {
+    return { ok: false, reason: 'platform_mismatch' };
+  }
+  if (compareSemver(manifest.version, currentVersion) <= 0) {
+    return { ok: false, reason: 'downgrade_rejected' };
+  }
+  let sigOk = false;
+  try {
+    const data = canonicalManifestBytes(manifest);
+    const sigBuf = Buffer.from(String(signatureBase64), 'base64');
+    sigOk = crypto.verify(null, data, publicKeyPem, sigBuf) || crypto.verify('sha256', data, publicKeyPem, sigBuf);
+  } catch {
+    sigOk = false;
+  }
+  if (!sigOk) return { ok: false, reason: 'invalid_signature' };
+
+  if (artifactPath) {
+    try {
+      const buf = fs.readFileSync(artifactPath);
+      if (Number(manifest.size) && buf.length !== Number(manifest.size)) {
+        return { ok: false, reason: 'size_mismatch' };
+      }
+      const actualSha = crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
+      if (String(manifest.sha256 || '').toLowerCase() !== actualSha) {
+        return { ok: false, reason: 'hash_mismatch' };
+      }
+    } catch {
+      return { ok: false, reason: 'artifact_unreadable' };
+    }
+  }
+  return { ok: true, version: manifest.version, keyId: manifest.keyId || '' };
+}
 
 function compareSemver(a, b) {
   const pa = String(a || '0.0.0').replace(/^v/i, '').split('-')[0].split('.').map((n) => parseInt(n, 10) || 0);
@@ -244,4 +293,6 @@ module.exports = {
   ArialAutoUpdater,
   compareSemver,
   isHttpsFeedUrl,
+  canonicalManifestBytes,
+  verifySignedManifest,
 };

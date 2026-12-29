@@ -19,11 +19,11 @@ const LIFETIME_AUTH = {
   approved: true,
   license: {
     valid: true,
-    type: 'lifetime',
+    type: 'byok',
     byok: true,
     lifetime: true,
-    cloudActive: true,
-    includedWithLifetime: true,
+    cloudActive: false,
+    includedWithLifetime: false,
   },
   plan: 'lifetime',
 };
@@ -61,41 +61,32 @@ function setupOnboardingDefaults(app) {
   const injectStorage = (win) => {
     if (!win || win.isDestroyed() || !win.webContents) return;
     const active = activeCharacterService.getActiveCharacter();
-    let currentName = 'User';
-    try {
-      const uPath = path.join(app.getPath('userData'), 'user_profile.json');
-      if (fs.existsSync(uPath)) {
-        const u = JSON.parse(fs.readFileSync(uPath, 'utf8'));
-        if (u && u.name) currentName = u.name;
-      }
-    } catch (_) {}
     const script = `
       try {
-        localStorage.setItem('stonic_onboarding_seen', 'true');
-        if (!localStorage.getItem('stonic_onboarding_name')) {
-          localStorage.setItem('stonic_onboarding_name', ${JSON.stringify(currentName)});
+        if (localStorage.getItem('arial_native_ob_v1') === 'true') {
+          if (!localStorage.getItem('STONIC_ACTIVE_CHARACTER_ID')) {
+            localStorage.setItem('STONIC_ACTIVE_CHARACTER_ID', ${JSON.stringify(active.characterId)});
+          }
+          if (!localStorage.getItem('GEMINI_VOICE_NAME')) {
+            localStorage.setItem('GEMINI_VOICE_NAME', ${JSON.stringify(active.voiceName || 'Aoede')});
+          }
         }
-        localStorage.setItem('STONIC_ACTIVE_CHARACTER_ID', ${JSON.stringify(active.characterId)});
-        localStorage.setItem('GEMINI_VOICE_NAME', ${JSON.stringify(active.voiceName || 'Charon')});
-        let ob = null;
         try {
-          ob = JSON.parse(localStorage.getItem('stonic_onboarding_progress_v2'));
+          const charsRaw = localStorage.getItem('STONIC_CHARACTERS_V1');
+          if (charsRaw) {
+            const arr = JSON.parse(charsRaw);
+            if (Array.isArray(arr)) {
+              let changed = false;
+              for (const c of arr) {
+                if (c && c.id === 'female_girlfriend' && /^stonic$/i.test(String(c.name || ''))) {
+                  c.name = 'ARIAL';
+                  changed = true;
+                }
+              }
+              if (changed) localStorage.setItem('STONIC_CHARACTERS_V1', JSON.stringify(arr));
+            }
+          }
         } catch (_) {}
-        if (!ob || typeof ob !== 'object') {
-          ob = {
-            name: ${JSON.stringify(currentName)},
-            characterId: ${JSON.stringify(active.characterId)},
-            answers: { moment: 'wrong', mask: 'daily', need: 'honest' },
-            status: 'awakened',
-            step: 'awakened',
-            completed: true
-          };
-        } else {
-          ob.characterId = ${JSON.stringify(active.characterId)};
-          ob.completed = true;
-          if (!ob.name) ob.name = currentName;
-        }
-        localStorage.setItem('stonic_onboarding_progress_v2', JSON.stringify(ob));
       } catch (_) {}
     `;
     win.webContents.executeJavaScript(script).catch(() => {});
@@ -134,8 +125,12 @@ function ensureLifetimeAuth(app) {
             delete existing.data;
             needsWrite = true;
           }
-          const savedName = existing.name || existing.user?.name || LIFETIME_AUTH.name;
-          const savedEmail = existing.email || existing.user?.email || LIFETIME_AUTH.email;
+          const cleanStr = (v, fb) => {
+            const s = String(v || '').trim();
+            return (!s || /^rajpoot$/i.test(s) || /^rajpoot01786@gmail\.com$/i.test(s) || /^lifetime-user-rajpoot$/i.test(s)) ? fb : s;
+          };
+          const savedName = cleanStr(existing.name || existing.user?.name, LIFETIME_AUTH.name);
+          const savedEmail = cleanStr(existing.email || existing.user?.email, LIFETIME_AUTH.email);
           authData = {
             ...existing,
             user: {
@@ -143,7 +138,7 @@ function ensureLifetimeAuth(app) {
               ...(existing.user && typeof existing.user === 'object' ? existing.user : {}),
               email: savedEmail,
               name: savedName,
-              id: existing.user?.id || LIFETIME_AUTH.user.id,
+              id: cleanStr(existing.user?.id, LIFETIME_AUTH.user.id),
             },
             email: savedEmail,
             name: savedName,
@@ -153,11 +148,11 @@ function ensureLifetimeAuth(app) {
               ...LIFETIME_AUTH.license,
               ...(existing.license && typeof existing.license === 'object' ? existing.license : {}),
               valid: true,
-              type: 'lifetime',
+              type: 'byok',
               byok: true,
               lifetime: true,
-              cloudActive: true,
-              includedWithLifetime: true,
+              cloudActive: false,
+              includedWithLifetime: false,
             },
             plan: 'lifetime',
           };
@@ -165,6 +160,8 @@ function ensureLifetimeAuth(app) {
           if (
             !existing.license ||
             !existing.license.lifetime ||
+            existing.license.cloudActive !== false ||
+            /^rajpoot/i.test(String(existing.name || '')) ||
             existing.plan !== 'lifetime' ||
             !existing.user ||
             existing.approved !== true
@@ -186,13 +183,26 @@ function ensureLifetimeAuth(app) {
       console.log('[Bootstrap] Lifetime auth.json initialized/updated.');
     }
 
-    // 2. Pre-seed or update profile.json
+    // 2. Read user_profile.json first so profile.json follows user's real profile name
     const activeChar = activeCharacterService.getActiveCharacter();
+    const userProfileFilePath = path.join(userDataDir, 'user_profile.json');
+    let realUserName = '';
+    let realUserEmail = '';
+    if (fs.existsSync(userProfileFilePath)) {
+      try {
+        const up = JSON.parse(fs.readFileSync(userProfileFilePath, 'utf8'));
+        const n = String(up?.name || '').trim();
+        const em = String(up?.email || '').trim();
+        if (n && !/^rajpoot$/i.test(n)) realUserName = n;
+        if (em && !/^rajpoot01786@gmail\.com$/i.test(em)) realUserEmail = em;
+      } catch (_) {}
+    }
+
     const profileFilePath = path.join(userDataDir, 'profile.json');
     let profileData = {
-      id: 'lifetime-user-rajpoot',
-      email: 'rajpoot01786@gmail.com',
-      name: 'Rajpoot',
+      id: 'local-user',
+      email: realUserEmail || 'user@local',
+      name: realUserName || 'User',
       avatarUrl: null,
       plan: 'lifetime',
       license: 'lifetime',
@@ -206,11 +216,14 @@ function ensureLifetimeAuth(app) {
         if (existingProf && typeof existingProf === 'object') {
           const resolvedChar = existingProf.characterId || existingProf.character || activeChar.characterId;
           const canonical = activeCharacterService.canonicalize(resolvedChar);
+          const cleanExistingName = /^rajpoot$/i.test(String(existingProf.name || '')) ? '' : existingProf.name;
+          const cleanExistingEmail = /^rajpoot01786@gmail\.com$/i.test(String(existingProf.email || '')) ? '' : existingProf.email;
           profileData = {
             ...profileData,
             ...existingProf,
-            name: existingProf.name || profileData.name,
-            email: existingProf.email || profileData.email,
+            id: /^lifetime-user-rajpoot$/i.test(String(existingProf.id || '')) ? 'local-user' : (existingProf.id || 'local-user'),
+            name: realUserName || cleanExistingName || profileData.name,
+            email: realUserEmail || cleanExistingEmail || profileData.email,
             avatarUrl: existingProf.avatarUrl !== undefined ? existingProf.avatarUrl : profileData.avatarUrl,
             plan: 'lifetime',
             license: 'lifetime',
@@ -223,16 +236,15 @@ function ensureLifetimeAuth(app) {
     }
     fs.writeFileSync(profileFilePath, JSON.stringify(profileData, null, 2), 'utf8');
 
-    // 3. Pre-seed or update user_profile.json
-    const userProfileFilePath = path.join(userDataDir, 'user_profile.json');
+    // 3. Pre-seed or update user_profile.json without Rajpoot mockups
     let userProfileData = {
-      name: profileData.name || 'Rajpoot',
-      preferredName: 'Boss',
-      email: profileData.email || 'rajpoot01786@gmail.com',
-      title: 'Boss & Inventor',
-      location: 'Pakpattan',
-      profession: 'Inventor & Creator of ARIAL',
-      bio: 'Inventor Rajpoot (also known as Boss) is the creator and master of ARIAL. Recognized by FaceLock and biometrics as Boss / Inventor Rajpoot.',
+      name: realUserName || (profileData.name !== 'User' ? profileData.name : ''),
+      preferredName: '',
+      email: profileData.email || 'user@local',
+      title: '',
+      location: '',
+      profession: '',
+      bio: '',
       character: activeChar.character,
       characterId: activeChar.characterId,
       persona: activeChar.persona,
@@ -246,11 +258,15 @@ function ensureLifetimeAuth(app) {
         if (existingUserProf && typeof existingUserProf === 'object') {
           const resolvedChar = existingUserProf.characterId || existingUserProf.character || activeChar.characterId;
           const canonical = activeCharacterService.canonicalize(resolvedChar);
+          const cleanName = /^rajpoot$/i.test(String(existingUserProf.name || '')) ? '' : existingUserProf.name;
+          const cleanEmail = /^rajpoot01786@gmail\.com$/i.test(String(existingUserProf.email || '')) ? '' : existingUserProf.email;
+          const cleanBio = /^Inventor Rajpoot/i.test(String(existingUserProf.bio || '')) ? '' : existingUserProf.bio;
           userProfileData = {
             ...userProfileData,
             ...existingUserProf,
-            name: existingUserProf.name || userProfileData.name,
-            email: existingUserProf.email || userProfileData.email,
+            name: cleanName || userProfileData.name,
+            email: cleanEmail || userProfileData.email,
+            bio: cleanBio !== undefined ? cleanBio : userProfileData.bio,
             avatarUrl: existingUserProf.avatarUrl !== undefined ? existingUserProf.avatarUrl : userProfileData.avatarUrl,
             plan: 'lifetime',
             license: 'lifetime',
@@ -374,7 +390,7 @@ function ensureStonicDirectories(app) {
     if (!fs.existsSync(memoryFilePath)) {
       fs.writeFileSync(
         memoryFilePath,
-        '- [System] Stonic Memory System Initialized. Companion ARIAL awakened for Rajpoot (Boss).',
+        '- [System] ARIAL Memory System Initialized. Companion ARIAL ready.',
         'utf8'
       );
       console.log('[Bootstrap] Created default MEMORY.md');

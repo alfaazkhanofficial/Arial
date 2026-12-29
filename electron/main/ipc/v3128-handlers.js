@@ -197,32 +197,8 @@ function registerV3128Handlers() {
   });
 
   handle('arial:v3128-chat-search', async (_ev, { query = '' } = {}) => {
-    const q = String(query || '').trim().toLowerCase();
     const chatsPath = path.join(app.getPath('userData'), 'chats.json');
-    try {
-      if (!fs.existsSync(chatsPath)) return { ok: true, matches: [] };
-      const chats = JSON.parse(fs.readFileSync(chatsPath, 'utf8'));
-      const matches = [];
-      for (const conv of Array.isArray(chats) ? chats : []) {
-        for (const msg of Array.isArray(conv.messages) ? conv.messages : []) {
-          const text = String(msg.text || '');
-          if (!q || text.toLowerCase().includes(q)) {
-            matches.push({
-              conversationId: conv.id,
-              title: conv.title || 'Chat',
-              role: msg.role,
-              text: text.slice(0, 240),
-              ts: msg.ts || conv.updatedAt || 0,
-            });
-          }
-          if (matches.length >= 40) break;
-        }
-        if (matches.length >= 40) break;
-      }
-      return { ok: true, matches };
-    } catch {
-      return { ok: true, matches: [] };
-    }
+    return { ok: true, matches: searchChatHistory(chatsPath, query) };
   });
 
   handle('arial:v3128-chat-delete-all', async () => {
@@ -251,9 +227,14 @@ function registerV3128Handlers() {
     return { ok: true, items };
   });
 
-  handle('arial:v3128-visual-memories-add', async (_ev, { title = '', story = '', imageBase64 = '', mimeType = 'image/png' } = {}) => {
+  handle('arial:v3128-visual-memories-search', async (_ev, { query = '', tag = '' } = {}) => {
+    return { ok: true, items: searchVisualMemories(app.getPath('userData'), query, tag) };
+  });
+
+  handle('arial:v3128-visual-memories-add', async (_ev, { title = '', story = '', description = '', tags = [], source = 'desktop', metadata = {}, imageBase64 = '', mimeType = 'image/png' } = {}) => {
     const cleanTitle = String(title || '').trim() || 'Visual Memory';
-    const cleanStory = String(story || '').trim();
+    const cleanStory = String(description || story || '').trim();
+    const cleanTags = Array.isArray(tags) ? tags.map((t) => String(t).trim()).filter(Boolean) : [];
     const id = crypto.randomUUID();
     const ext = /jpe?g/i.test(mimeType) ? 'jpg' : /webp/i.test(mimeType) ? 'webp' : 'png';
     const fileName = `${id}.${ext}`;
@@ -263,11 +244,43 @@ function registerV3128Handlers() {
       const raw = String(imageBase64).replace(/^data:[^;]+;base64,/, '');
       fs.writeFileSync(path.join(dir, fileName), Buffer.from(raw, 'base64'));
     }
+    const nowIso = new Date().toISOString();
     const items = readVisualMemories();
-    const entry = { id, title: cleanTitle, story: cleanStory, fileName: imageBase64 ? fileName : '', mimeType, createdAt: Date.now() };
+    const entry = {
+      id,
+      imagePath: imageBase64 ? path.join(dir, fileName) : '',
+      fileName: imageBase64 ? fileName : '',
+      title: cleanTitle,
+      description: cleanStory,
+      story: cleanStory,
+      tags: cleanTags,
+      source: ['desktop', 'remote', 'camera', 'import'].includes(source) ? source : 'desktop',
+      metadata: metadata && typeof metadata === 'object' ? metadata : {},
+      mimeType,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
     items.unshift(entry);
     writeVisualMemories(items);
     return { ok: true, item: entry };
+  });
+
+  handle('arial:v3128-visual-memories-update', async (_ev, { id = '', title, description, story, tags } = {}) => {
+    const items = readVisualMemories();
+    const idx = items.findIndex((i) => i.id === id);
+    if (idx < 0) return { ok: false, error: 'not_found' };
+    const cur = items[idx];
+    const next = {
+      ...cur,
+      title: title !== undefined ? String(title).trim() || cur.title : cur.title,
+      description: (description !== undefined || story !== undefined) ? String(description ?? story).trim() : (cur.description || cur.story || ''),
+      story: (description !== undefined || story !== undefined) ? String(description ?? story).trim() : (cur.story || cur.description || ''),
+      tags: Array.isArray(tags) ? tags.map((t) => String(t).trim()).filter(Boolean) : (cur.tags || []),
+      updatedAt: new Date().toISOString(),
+    };
+    items[idx] = next;
+    writeVisualMemories(items);
+    return { ok: true, item: next };
   });
 
   handle('arial:v3128-visual-memories-delete', async (_ev, { id = '' } = {}) => {
@@ -280,11 +293,79 @@ function registerV3128Handlers() {
     writeVisualMemories(items.filter((i) => i.id !== id));
     return { ok: true };
   });
+
+  handle('arial:v3128-verify-speaker', async (_ev, { sampleRms = 0 } = {}) => {
+    const prefs = readV3128Prefs();
+    return { ok: true, ...verifySpeakerSample({ enrolledProfile: prefs.enrolledVoiceProfile, sampleRms }) };
+  });
+
+  handle('arial:v3128-delete-voice-profile', async () => {
+    const updated = writeV3128Prefs({ voiceRecognitionEnabled: false, enrolledVoiceProfile: null });
+    return { ok: true, prefs: updated };
+  });
+}
+
+function searchChatHistory(chatsPath, query = '') {
+  const q = String(query || '').trim().toLowerCase();
+  try {
+    if (!chatsPath || !fs.existsSync(chatsPath)) return [];
+    const chats = JSON.parse(fs.readFileSync(chatsPath, 'utf8'));
+    const matches = [];
+    for (const conv of Array.isArray(chats) ? chats : []) {
+      for (const msg of Array.isArray(conv.messages) ? conv.messages : []) {
+        const text = String(msg.text || '');
+        if (!q || text.toLowerCase().includes(q)) {
+          matches.push({
+            id: msg.id || '',
+            conversationId: conv.id,
+            title: conv.title || 'Chat',
+            role: msg.role,
+            text: text.slice(0, 240),
+            ts: msg.ts || conv.updatedAt || 0,
+          });
+        }
+        if (matches.length >= 40) break;
+      }
+      if (matches.length >= 40) break;
+    }
+    return matches;
+  } catch {
+    return [];
+  }
+}
+
+function searchVisualMemories(userDataDir, query = '', tag = '') {
+  const q = String(query || '').trim().toLowerCase();
+  const t = String(tag || '').trim().toLowerCase();
+  return readVisualMemories(userDataDir).filter((item) => {
+    const hay = `${item.title || ''} ${item.description || item.story || ''} ${(item.tags || []).join(' ')} ${item.createdAt || ''}`.toLowerCase();
+    const matchQ = !q || hay.includes(q);
+    const matchT = !t || (item.tags || []).some((x) => String(x).toLowerCase() === t);
+    return matchQ && matchT;
+  });
+}
+
+function verifySpeakerSample({ enrolledProfile, sampleRms = 0, threshold = 0.72 } = {}) {
+  if (!enrolledProfile || !Number.isFinite(Number(enrolledProfile.rmsBaseline)) || Number(enrolledProfile.rmsBaseline) <= 0) {
+    return { recognized: false, state: 'unknown', confidence: 0, reason: 'not_enrolled' };
+  }
+  const base = Number(enrolledProfile.rmsBaseline);
+  const sample = Number(sampleRms);
+  if (!Number.isFinite(sample) || sample <= 0) {
+    return { recognized: false, state: 'unknown', confidence: 0, reason: 'poor_sample' };
+  }
+  const ratio = Math.min(base, sample) / Math.max(base, sample);
+  const confidence = Number(ratio.toFixed(3));
+  const matched = confidence >= threshold;
+  return { recognized: matched, state: matched ? 'matched' : 'unknown', confidence };
 }
 
 module.exports = {
   SUPPORTED_LANGUAGES,
   readV3128Prefs,
   writeV3128Prefs,
+  searchChatHistory,
+  searchVisualMemories,
+  verifySpeakerSample,
   registerV3128Handlers,
 };
