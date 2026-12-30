@@ -1,147 +1,177 @@
 <div align="center">
 
-<img src="resources/public/logo.png" alt="ARIAL Logo" width="110" />
+<img src="resources/public/logo.png" alt="ARIAL OS Gen 1 Logo" width="128" />
 
-# ARIAL — OS Gen 1
+# ◈ ARIAL — OS GEN 1
 
-**100% Free, Local-First Desktop AI Companion & Mobile Remote Assistant for Windows**
+**The Autonomous, Local-First AI Character & Companion Inside Your Windows PC**
 
-Created by **Alfaaz Khan**
+*Voice-native intelligence · On-device ONNX Voice & Face ID · Live Visual Hub · Global 3D World Briefs · Encrypted Mobile Remote*
 
-[![Version](https://img.shields.io/badge/version-3.1.28%20(Gen%201)-0ea5e9?style=for-the-badge)](https://github.com/alfaazkhanofficial/Arial/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-22c55e?style=for-the-badge)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-6366f1?style=for-the-badge)](electron-builder.json)
-[![BYOK](https://img.shields.io/badge/AI%20Engine-Bring%20Your%20Own%20Keys-10b981?style=for-the-badge)](#ai-engine-byok)
-[![Community](https://img.shields.io/badge/YouTube-%40TezBuilds-FF0000?style=for-the-badge)](https://www.youtube.com/@TezBuilds)
+Created by **Alfaaz Khan** ([@TezBuilds](https://www.youtube.com/@TezBuilds))
 
-[Latest Releases](https://github.com/alfaazkhanofficial/Arial/releases) · [Live ARIAL Remote PWA](https://arial-remote.alfaazkhan3617.workers.dev) · [Architecture Docs](docs/ARIAL_REMOTE_ARCHITECTURE.md) · [@TezBuilds YouTube](https://www.youtube.com/@TezBuilds)
+[![Version](https://img.shields.io/badge/ARIAL_OS-v3.1.28_Gen_1-00f0ff?style=for-the-badge&labelColor=060b14)](https://github.com/alfaazkhanofficial/Arial/releases)
+[![Platform](https://img.shields.io/badge/Windows-10_%2F_11_x64-38bdf8?style=for-the-badge&labelColor=060b14)](electron-builder.json)
+[![Architecture](https://img.shields.io/badge/Engine-BYOK_Local--First-10b981?style=for-the-badge&labelColor=060b14)](#ai-engine--local-prompt-architecture)
+[![Voice ID](https://img.shields.io/badge/Voice_ID-ONNX_256--Dim-8b5cf6?style=for-the-badge&labelColor=060b14)](#onnx-voice-recognition--speaker-filtering)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=for-the-badge&labelColor=060b14)](LICENSE)
+
+[**Website**](https://arialai.vercel.app) · [**Releases**](https://github.com/alfaazkhanofficial/Arial/releases) · [**Live ARIAL Remote PWA**](https://arial-remote.alfaazkhan3617.workers.dev) · [**Architecture Docs**](docs/ARIAL_REMOTE_ARCHITECTURE.md) · [**@TezBuilds YouTube**](https://www.youtube.com/@TezBuilds)
 
 </div>
 
 ---
 
-**ARIAL** (`v3.1.28`) is an open-source, self-contained Electron desktop AI companion paired with an installable mobile PWA (**ARIAL Remote**). It runs **100% on your PC with your own API keys**—no paid cloud plans, no subscription walls, and no account lock-in.
-
-## Table of Contents
-
-- [Core Features](#core-features)
-- [AI Engine (BYOK)](#ai-engine-byok)
-- [ARIAL Remote (`apps/remote-pwa` & `desktop/remote`)](#arial-remote)
-- [Repository Structure](#repository-structure)
-- [Quick Start](#quick-start)
-- [Building Windows Installers](#building-windows-installers)
-- [Deploying ARIAL Remote & Relay](#deploying-arial-remote--relay)
-- [Testing & Verification](#testing--verification)
-- [Privacy, Security & License](#privacy-security--license)
+> **ARIAL OS Gen 1 (`v3.1.28`)** is a 100% self-contained, local-first AI desktop operating layer built with Electron, React, and a Pipecat + Claude Agent SDK Python runtime. Powered entirely by **your own API keys (BYOK)** — zero subscriptions, zero cloud lock-in, and complete on-device privacy for your voiceprints, face templates, memories, and chats.
 
 ---
 
-## Core Features
-
-### Desktop Workspace (`electron/` & `dist/`)
-- **Holographic Workspace (`ARIAL Gen 1`):** Switch seamlessly between **New Mode** (real-time conversational voice & particle avatar), **Classic Mode**, and a compact **Floating** desktop companion bar.
-- **Native Multi-Stage Onboarding:** Guides first-time setup with live hardware diagnostics (`onboarding:machine-scan`), profile personalization, companion character & persona selection, optional Day-1 visual & voice teaching, and holographic awakening (`electron/main/ipc/onboarding-handlers.js`, `electron/services/onboarding-*.js`, `electron/services/cinema-control.js`).
-- **10 Holographic Characters (`electron/services/active-character.js`):**
-  - **Female (`Aoede`):** `ARIAL` (default), `Partner`, `Best Friend`, `Assistant`, `Listener`, `Soulmate` — with customizable visual styles (`waves`, `bob`, `silk`).
-  - **Male (`Charon`):** `Jarvis`, `Boyfriend`, `Bro`, `Mentor`.
-- **78 AI Languages (`electron/services/ai-language.js`):** Listen and converse across 78 languages while keeping desktop menus in English.
-- **Multi-Person Spectral Voice Recognition (`electron/services/voice-id.js` & `resources/stonic-voice/stonic_voice/voice_id.py`):**
-  - Extracts 16-band normalized PCM spectral embeddings locally (`voice-id.json`, no audio recordings stored).
-  - Supports owner voice enrollment plus additional family/guest voices with per-person capability toggles (`canWork` and `canKnow`) and configurable unknown-speaker behavior (`talk` / `ignore` / `stayQuiet`).
-- **Visual Memories & Face Lock:**
-  - **Visual Memories (`electron/services/visual-memory.js`):** Save photos with stories locally, generate thumbnails, and enroll/identify/rename/forget faces on-device (`sface.onnx` + MediaPipe WASM).
-  - **Face Lock (`electron/services/facelock-core.js`, `electron/services/facelock-manager.js`):** Local webcam facial verification that locks sensitive PC execution until unlocked on the PC.
-- **Persistent Memory, Notes & Chat Recall:**
-  - **File Memory (`electron/services/file-memory/`):** Structured local `/memories` store plus root `SOUL.md` and `MEMORY.md`.
-  - **Chat History & BM25 Recall (`chat-history.js`, `chat-carry.js`, `chat-index.js`):** JSONL session logging, cross-session carry-over, and local full-text search recall.
-  - **Notes & To-dos:** Stored directly on local disk (`userData`) and synced cleanly with ARIAL Remote without any cloud login requirement.
-- **Awareness, Wake Triggers & Automation:**
-  - **Visual Hub & Gesture Control (`gesture-control.js`, `gesture-motor.js`):** Interactive visual canvas generation and webcam hand-gesture controls.
-  - **Desktop Presence, Push-to-Talk & Clap/Wake Triggers (`desktop-presence.js`, `push-to-talk.js`, `resources/wake_word_bg.py`):** System-wide hotkey capture, double-clap detection, and active monitor awareness (`awareness-manager.js`).
-  - **Local Auto-Updater (`electron/services/arial-updater.js`):** Signed manifest verification with HTTPS enforcement and configurable background checks (`auto_update.json`).
-
----
-
-## AI Engine (BYOK)
-
-ARIAL operates strictly in **Bring Your Own Keys (`byok`)** mode via encrypted local key storage (`electron/services/key-store.js`)—no cloud paywalls or metered allowances:
-
-| Provider | Capabilities |
-| --- | --- |
-| **Google Gemini** | Live real-time voice (`gemini-3.8-live`), TTS (`gemini-3.8-flash-tts`, `gemini-2.5-flash-preview-tts`), reasoning (`gemini-3.5-flash-lite`, `gemini-3.8-flash`), search, and vision |
-| **OpenRouter** | Multi-model routing, computer screen control (`computer-manager.js`), and desktop awareness |
-| **Anthropic Claude** | High-reasoning agent brain & tool execution |
-| **Windows SAPI Fallback** | Offline gender-matched `System.Speech` WAV synthesis (`desktop/remote/tts.js`) when offline or out of TTS quota |
-
----
-
-## ARIAL Remote
-
-Control, chat, view notes/tasks, trigger routines, and hold live voice/camera calls with your PC from any Android or iOS browser via the installable PWA hosted at **`https://arial-remote.alfaazkhan3617.workers.dev`**.
+## ⚡ System Architecture
 
 ```mermaid
-flowchart LR
-    Phone["Phone Browser / Installed PWA<br/>(apps/remote-pwa)<br/>ECDSA P-256 Identity"] <-- "HTTPS /pair + WebSocket<br/>E2E Control & WebRTC Signaling" --> Relay["Cloudflare Workers + Durable Objects<br/>(services/cf-relay)<br/>arial-remote.alfaazkhan3617.workers.dev"]
-    Relay <-- "Persistent PC WebSocket<br/>Challenge/Signature Auth" --> PC["ARIAL Desktop Coordinator<br/>(desktop/remote & remote-server.js)"]
-    PC <--> Tools["PC Brain, Voice/SAPI TTS,<br/>SQLite Sync, PowerShell, File Inbox"]
-```
+flowchart TB
+    subgraph UI["Renderer Layer (dist/)"]
+        Orb["Holographic Core &<br/>10 Character Personas"]
+        Hub["Unified 3-Tab Workspace<br/>Schedule | Visual Hub | Gesture"]
+        World["Your World<br/>3D Globe + Intelligence Briefs"]
+        MemUI["Memory & Visual Memories<br/>Webcam Face ID + Album"]
+    end
 
-- **Cryptographic Single-Use QR Pairing (`desktop/remote/pairing.js`):** Generates live QR SVG codes (`https://arial-remote.alfaazkhan3617.workers.dev/pair#pc=...&s=...&k=...`) with HMAC validation and explicit 6-digit SAS code approval inside **Settings → ARIAL Remote**.
-- **Bidirectional SQLite Sync (`desktop/remote/sync-store.js`):** Keeps chats, notes, to-dos, routines, and active characters synchronized between PC and phone.
-- **Permission & Face-Lock Gate (`desktop/remote/permissions.js`):** Respects granular permissions (`screenView`, `inputControl`, `fileTransfer`, `clipboardSync`, `systemControl`, `aiExecution`) and blocks remote control actions whenever Face Lock is active.
+    subgraph Main["Electron Main Process (electron/)"]
+        IPC["Context-Isolated IPC Bridge<br/>(preload.js Allowlist)"]
+        Markers["Local Prompt-Marker Expander<br/>(prompt-markers.js)"]
+        Services["Core Services<br/>VisualMemory · VoiceID · FileMemory · WorldFeed · Startup"]
+        VBM["VoiceBetaManager<br/>Session & Tool Orchestrator"]
+    end
+
+    subgraph Voice["Python Voice & Agent Engine (resources/stonic-voice/)"]
+        Pipecat["Pipecat WebRTC Pipeline<br/>VAD + Smart Turn + Seamless STT + Gemini TTS"]
+        ONNX["ONNX Speaker Engine<br/>(models/speaker.onnx · 256-dim)"]
+        SDK["Claude Agent SDK<br/>PowerShell · Files · Visual · World · Gemini Relay"]
+    end
+
+    subgraph Remote["ARIAL Remote (apps/remote-pwa + services/cf-relay)"]
+        PWA["Mobile PWA<br/>QR Pairing + ECDSA P-256"]
+        CF["Cloudflare Workers +<br/>Durable Objects Relay"]
+    end
+
+    UI <--> IPC
+    IPC <--> Services
+    IPC <--> VBM
+    VBM --> Markers
+    VBM <-->|HTTP + Stdout JSON| Voice
+    Pipecat <--> ONNX
+    Pipecat <--> SDK
+    Main <-->|Authenticated WebSocket| CF
+    CF <--> PWA
+```
 
 ---
 
-## Repository Structure
+## 🧠 Core Capabilities
+
+### 1. Dual Voice Intelligence (`New` & `Classic` Modes)
+- **New Mode (Real-Time WebRTC + Agent SDK):** Low-latency Pipecat audio pipeline (`resources/stonic-voice/server.py`) with Silero VAD, Local Smart Turn v3, Seamless Gemini STT, expressive Gemini TTS (`Charon` / `Aoede`), and live tool execution (`PowerShell`, file tools, screen control, clipboard, media, web search, Visual Hub).
+- **Classic Mode:** Gemini Live real-time voice paired with background Claude Agent SDK task execution (`/work/task`).
+- **Push-to-Talk & Hands-Free:** Supports continuous conversation mode, system-wide Push-to-Talk hotkeys, and Floating desktop bar mode.
+
+### 2. ONNX Voice Recognition & Speaker Filtering
+- Powered locally by **`models/speaker.onnx`** (`resources/stonic-voice/stonic_voice/voice_id.py` + `voice_worker.py`), extracting 80-bin log-mel filterbank **256-dimensional speaker embeddings**.
+- **Enrollment & Multi-Speaker Profiles (`electron/services/voice-id.js`):** Enroll your own voice plus family/guests with granular permissions (`canWork` and `canKnow`).
+- **Live Pipeline Filtering (`stonic_voice/people.py`):** Taps raw microphone frames in real time (`_PeopleTap`), verifies speaker identity before LLM dispatch, and enforces your **Unknown Speaker** policy (`Ignore` silently drops unrecognized voices; `Talk to them` keeps conversation open).
+
+### 3. Unified Workspace: `Schedule | Visual Hub | Gesture`
+- **Visual Hub (`visual.py`):** Generates complete, self-contained interactive HTML5/SVG blueprints, telemetry dashboards, comparisons, and explanations directly inside a sandboxed live frame.
+- **Schedule & Voice Reminders (`schedules.py`):** Create one-time or recurring reminders by voice (*"In 10 minutes, remind me to stretch"*, *"Every morning at 9, tell me the news"*).
+- **Gesture Control (`gesture-control.js` & `gesture-motor.js`):** Hands-free webcam hand-tracking for cursor movement, scrolling, media controls, and ARIAL summon gestures.
+
+### 4. Your World & Live Web Search
+- **3D Interactive Globe + Daily Intelligence Brief (`world.py`):** Reads your local memory notes, runs focused live web searches (`electron/services/web-search.js`), and renders geotagged brief cards pinned to a 3D globe alongside live **GDELT DOC 2.0** global headlines (`world-feed.js`).
+
+### 5. Persistent Memory, Visual Memories & Face Lock
+- **Visual Memories (`electron/services/visual-memory.js`):** Capture your face via webcam (`faceEnroll` / `faceStatus` / `faceForget`), store photos with stories and thumbnails, and run on-device multi-frame face identification (`face-identify`).
+- **File Memory (`electron/services/file-memory/`):** Structured local `/memories` Markdown knowledge base with `SOUL.md` & `MEMORY.md`.
+- **BM25 Chat Recall (`chat-history.js` & `chat-index.js`):** Persistent JSONL chat history with cursor pagination and cross-session auto-recall.
+- **Face Lock (`facelock-core.js` & `facelock-manager.js`):** Local facial verification gate for sensitive PC and remote actions.
+
+### 6. Holographic Characters & 78 AI Languages
+- **10 Built-in Characters (`electron/services/active-character.js`):** `ARIAL`, `Partner`, `Best Friend`, `Assistant`, `Listener`, `Soulmate`, `Jarvis`, `Boyfriend`, `Bro`, and `Mentor` with customizable avatar styles (`waves`, `bob`, `silk`).
+- **78 AI Languages (`electron/services/ai-language.js`):** Converse naturally in English, Roman Urdu, Hindi, Arabic, and 70+ languages while keeping desktop menus in English.
+
+---
+
+## 🔑 AI Engine & Local Prompt Architecture
+
+ARIAL operates **100% locally in BYOK (Bring Your Own Keys) mode** with encrypted key storage (`electron/services/key-store.js`) and a built-in **Local Prompt-Marker Expander** (`electron/services/prompt-markers.js`) + **Gemini Relay** (`stonic_voice/gemini_relay.py`):
+
+| Provider | Supported Roles |
+| :--- | :--- |
+| **Google Gemini** | Voice STT/TTS (`gemini-3.8-live`, `gemini-3.8-flash-tts`), Agent & Visual/World reasoning via local `gemini_relay.py`, Google Search grounding |
+| **Anthropic Claude** | Native Claude Agent SDK brain, Visual Hub designer, Your World intelligence, and tool execution |
+| **OpenRouter** | Multi-model routing (Claude models for full Agent SDK, general models for chat & vision) |
+| **Groq** | High-speed LLM inference |
+| **Windows SAPI** | Offline fallback speech synthesis (`desktop/remote/tts.js`) |
+
+---
+
+## 📱 ARIAL Remote
+
+Control, chat, manage notes/to-dos, and start live calls with your PC from any phone via the installable PWA at **[`arial-remote.alfaazkhan3617.workers.dev`](https://arial-remote.alfaazkhan3617.workers.dev)**:
+
+- **Single-Use Cryptographic QR Pairing (`desktop/remote/pairing.js`):** ECDSA P-256 device keys + HMAC-validated pairing + 6-digit SAS verification in **Settings → ARIAL Remote**.
+- **Bidirectional SQLite Sync (`desktop/remote/sync-store.js`):** Real-time sync for chats, notes, tasks, routines, and characters without cloud accounts.
+- **Granular Permission Gate (`desktop/remote/permissions.js`):** Independent toggles for screen view, input control, file transfer, clipboard sync, system control, and AI execution.
+
+---
+
+## 📂 Repository Structure
 
 ```text
 ARIAL-REA/
-├── apps/
-│   └── remote-pwa/           # React + TypeScript + Vite installable mobile PWA
-├── desktop/
-│   └── remote/               # Coordinator, Gemini brain, SAPI TTS, pairing, permissions, SQLite sync
-├── dist/                     # Desktop renderer bundle, CSS, MediaPipe/ONNX WASM, audio & onboarding assets
-├── docs/                     # Architecture, spec-pack, and deployment guides
+├── apps/remote-pwa/              # React + TypeScript + Vite mobile Remote PWA
+├── desktop/remote/               # Remote coordinator, pairing, permissions, SQLite sync, SAPI TTS
+├── dist/                         # Desktop renderer bundle, CSS, WASM, audio & onboarding assets
+├── docs/                         # Architecture & protocol documentation
 ├── electron/
-│   ├── main.js               # Electron main entrypoint, local static server, service bootstrap
-│   ├── main.bytenode.js      # Optional bytenode compiled loader
-│   ├── preload.js            # Context-isolated IPC bridge (electronAPI) & channel allowlist
+│   ├── main.js                   # Main entrypoint, static server, & lifecycle bootstrap
+│   ├── preload.js                # Context-isolated IPC allowlist bridge (electronAPI)
 │   ├── main/
-│   │   ├── bootstrap/        # Local BYOK auth/profile initialization & data directory setup
-│   │   ├── ipc/              # Modular IPC handlers (auth, chat, voice-id, visual-memory, remote, etc.)
-│   │   └── shared/           # Canonical identity JSON & path helpers
-│   └── services/             # Core desktop services (voice-id, visual-memory, file-memory, updater, etc.)
-├── packages/
-│   └── protocol/             # Shared envelope schema, validation, and binary file-chunk framing
-├── resources/                # App icons, updater config, Python voice sidecar (`stonic-voice`), & media
-├── scripts/                  # Release manifest & SHA-256 checksum generator
+│   │   ├── bootstrap/            # Local BYOK initialization & data directory setup
+│   │   ├── ipc/                  # Domain IPC handlers (auth, chat, voice-id, visual-memory, startup, remote)
+│   │   └── shared/               # Canonical ARIAL identity & path helpers
+│   └── services/                 # Core backend services (voice-beta-manager, prompt-markers, visual-memory, etc.)
+├── packages/protocol/            # Shared remote envelope schemas & binary chunk framing
+├── resources/
+│   ├── public/                   # App icons & carved-stone logo assets
+│   └── stonic-voice/             # Python Pipecat + Claude Agent SDK + ONNX speaker engine & worker
+├── scripts/                      # Release manifest & SHA-256 checksum generator
 ├── services/
-│   ├── cf-relay/             # Cloudflare Worker + Durable Object permanent relay
-│   └── free-relay/           # Standalone local/tunnel Node WebSocket relay fallback
-├── tests/                    # Automated Node test suites
-├── electron-builder.json     # Windows x64 NSIS & Portable packaging configuration
-├── package.json              # Scripts, runtime dependencies, and v3.1.28 metadata
-└── run.bat                   # One-click Windows launcher
+│   ├── cf-relay/                 # Cloudflare Workers + Durable Objects relay
+│   └── free-relay/               # Local/tunnel Node WebSocket relay fallback
+├── tests/                        # Automated Node test suites
+├── electron-builder.json         # Windows x64 NSIS, Portable & unpacked build config
+├── package.json                  # Scripts, dependencies & v3.1.28 metadata
+└── run.bat                       # One-click Windows launcher
 ```
 
 ---
 
-## Quick Start
+## 🚀 Quick Start
 
 ### Prerequisites
 - **Windows 10 / 11 (x64)**
 - **Node.js 20+** and **npm**
-- **Python 3.10+** (only required if running the Python voice/computer sidecar runtimes from source)
+- **Python 3.11** (bundled in packaged builds under `resources/voice-runtime`)
 
-### Run Locally
-Double-click [`run.bat`](run.bat) or run:
+### Run from Source
+Double-click [`run.bat`](run.bat) or run in PowerShell:
 
 ```powershell
 npm install
 npm start
 ```
 
-Verify a headless boot cleanly exits with `0`:
+Verify headless boot:
 
 ```powershell
 npx electron . --dry-run
@@ -149,60 +179,39 @@ npx electron . --dry-run
 
 ---
 
-## Building Windows Installers
-
-Packaging produces both an NSIS setup wizard and a standalone Portable executable in `release/` (gitignored):
+## 📦 Building for Windows
 
 ```powershell
-# Build both NSIS Setup + Portable (.exe)
+# Unpacked portable directory (release/win-unpacked/ARIAL.exe)
+npm run pack
+
+# Full Windows installers (NSIS Setup + Portable .exe)
 npm run dist
+npm run dist:nsis
+npm run dist:portable
 
-# Or build individual targets:
-npm run dist:nsis       # release/ARIAL-Setup-3.1.28.exe + .blockmap
-npm run dist:portable   # release/ARIAL-Portable-3.1.28.exe
-npm run pack            # Unpacked directory in release/win-unpacked
-
-# Generate release manifests (latest-pc.json & SHA256SUMS.txt)
+# Generate release manifest & SHA-256 checksums
 npm run release:manifest
 ```
 
 ---
 
-## Deploying ARIAL Remote & Relay
+## ✅ Testing & Verification
 
 ```powershell
-# 1. Build the mobile PWA
-cd apps/remote-pwa
-npm install
-npm run build
-
-# 2. Deploy PWA + Durable Object relay to Cloudflare Workers
-cd ../../services/cf-relay
-npx wrangler deploy
-```
-
----
-
-## Testing & Verification
-
-Run all unit and integration suites (`node:test`):
-
-```powershell
-# Main suite (FileMemory store, Canonical Identity, Remote Server, Auto-Updater)
+# Core unit & integration test suite (64 tests across 14 suites)
 npm test
 
-# Parity features suite (Chat history/recall, Visual Memory, Voice ID, AI Languages, Startup, Cinema/Film)
-node --test tests/stonic-parity-features.test.js
-
-# Remote clone & protocol spec compliance suites
-node --test tests/arial-remote-clone.test.js tests/spec-pack-compliance.test.js
+# Parity & protocol test suites
+node --test tests/stonic-parity-features.test.js tests/arial-remote-clone.test.js tests/spec-pack-compliance.test.js
 ```
 
 ---
 
-## Privacy, Security & License
+## 🔒 Privacy, Security & License
 
-- **Local-First & Zero Telemetry:** Profiles, voice embeddings (`voice-id.json`), face templates, chat logs, notes, and API keys remain locally on your PC under `%APPDATA%` / `Documents`.
-- **Canonical Identity Enforcement:** Runtime prompts, remote bridges, and character guards enforce canonical `ARIAL` / `Alfaaz Khan` / `ARIAL Remote` attribution (`electron/services/arial-identity.js`).
-- **Community & Tutorials:** Subscribe & connect on YouTube at [@TezBuilds](https://www.youtube.com/@TezBuilds).
-- **License:** Released under the [MIT License](LICENSE) © 2026 **Alfaaz Khan**.
+- **100% Local-First:** Voice embeddings (`voice-id.json`), face templates (`visual_memories/`), chat logs, notes, and encrypted API keys stay on your Windows machine.
+- **Zero Cloud Lock-In:** No required sign-in, no telemetry beacons, and no subscription paywalls.
+- **Community:** Subscribe and join the community at **[@TezBuilds](https://www.youtube.com/@TezBuilds)**.
+- **Website:** **[arialai.vercel.app](https://arialai.vercel.app)**
+- **License:** [MIT License](LICENSE) © 2026 **Alfaaz Khan**.
