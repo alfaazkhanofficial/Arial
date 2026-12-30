@@ -36,9 +36,9 @@ function registerChatHandlers() {
     return chatHistory.appendArchive(chatId, entries || entry);
   });
 
-  handle('chat-history:read', async (_ev, { chatId, limit, offset } = {}) => {
+  handle('chat-history:read', async (_ev, { chatId, limit, offset, before } = {}) => {
     const { chatHistory } = ensureServices();
-    return chatHistory.read(chatId, { limit, offset });
+    return chatHistory.read(chatId, { limit, offset, before });
   });
 
   handle('chat-history:clear', async (_ev, { chatId } = {}) => {
@@ -67,9 +67,9 @@ function registerChatHandlers() {
     return chatIndex.search({ query, chatId, limit });
   });
 
-  handle('chat-recall:auto', async (_ev, { prompt, chatId, limit } = {}) => {
+  handle('chat-recall:auto', async (_ev, { prompt, text, chatId, limit } = {}) => {
     const { chatIndex } = ensureServices();
-    return chatIndex.autoRecall({ prompt, chatId, limit });
+    return chatIndex.autoRecall({ prompt, text, chatId, limit });
   });
 }
 

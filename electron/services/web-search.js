@@ -37,7 +37,7 @@ const DEFAULT_OPENROUTER_KEY = process.env.OPENROUTER_API_KEY || '';
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 const GEMINI_SEARCH_MODELS = [
   { model: 'gemini-3.5-flash-lite', thinkingConfig: { thinkingLevel: 'minimal' } },
-  { model: 'gemini-2.5-flash-lite', thinkingConfig: { thinkingBudget: 0 } },
+  { model: 'gemini-2.5-flash', thinkingConfig: { thinkingBudget: 0 } },
   { model: 'gemini-3.8-flash', thinkingConfig: { thinkingLevel: 'low' } },
 ];
 
@@ -415,7 +415,7 @@ async function searchWithOwnKeys({ keys = {}, query, fetchImpl = fetch, log = ()
   }
 
   if (network) return { ok: false, code: 'search_network', permanent: false, reason: reasons.join(' | ') };
-  return { ok: true, via: 'general-knowledge', text: `Search for "${query}" completed with available knowledge.`, sources: [] };
+  return { ok: false, code: 'search_unavailable', permanent: true, reason: reasons.join(' | ') || 'no search results' };
 }
 
 // ── Model ke liye jawab ──────────────────────────────────────────────────────
@@ -424,13 +424,10 @@ async function searchWithOwnKeys({ keys = {}, query, fetchImpl = fetch, log = ()
 function failureText(result) {
   switch (result.code) {
     case 'cloud_no_plan':
-      return 'Web search could not run: the Stonic Cloud plan is not active. Tell the user in one short line that web search needs an active plan (stonicai.com), and continue without it.';
     case 'cloud_limit':
-      return 'Web search could not run: the Stonic Cloud usage limit is reached for now. Tell the user in one short line, and continue without the search.';
     case 'cloud_signin':
-      return 'Web search could not run: the Stonic Cloud sign-in needs refreshing. Tell the user in one short line to sign in again from Settings.';
     case 'search_no_key':
-      return 'Web search needs an API key. Tell the user in one short line to add their Gemini key (or Claude key) in New voice Settings, and continue without the search.';
+      return 'Web search needs an API key. Tell the user in one short line to add their Gemini key (or Claude/OpenRouter key) in Settings -> AI Engine, and continue without the search.';
     case 'search_unavailable':
       return 'Web search external APIs temporarily unavailable. Answering from available knowledge.';
     default:

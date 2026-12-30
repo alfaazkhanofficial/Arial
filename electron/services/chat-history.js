@@ -84,12 +84,22 @@ function createChatHistory({ getDir, logger = console } = {}) {
     return out;
   }
 
-  function read(chatId, { limit = 500, offset = 0 } = {}) {
+  function read(chatId, { limit = 500, offset = 0, before } = {}) {
     const file = chatFile(chatId);
     const all = readJsonl(file);
-    const start = Math.max(0, Number(offset) || 0);
     const max = Math.max(1, Number(limit) || 500);
-    return { ok: true, entries: all.slice(start, start + max), total: all.length };
+    let slice = all;
+    if (before !== undefined && before !== null && before !== '') {
+      const beforeNum = Number(before);
+      const idx = Number.isFinite(beforeNum)
+        ? all.findIndex((e) => Number(e.ts) >= beforeNum)
+        : all.findIndex((e) => e.id === before);
+      if (idx >= 0) slice = all.slice(0, idx);
+    }
+    const start = Math.max(0, Number(offset) || 0);
+    const messages = slice.slice(Math.max(0, slice.length - max - start), slice.length - start);
+    const more = slice.length > messages.length + start;
+    return { ok: true, entries: messages, messages, more, total: all.length };
   }
 
   function listChatIds() {

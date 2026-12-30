@@ -50,6 +50,7 @@ from stonic_voice.agent import CUT_IN, JOBS_RUNNING, STOPPED_MID, AgentBrain, Ag
 from stonic_voice.bridge import AppChannel, ToolBridge
 from stonic_voice.config import is_opening_cue
 from stonic_voice.floor import Floor, Signals, read_signals
+from stonic_voice.people import People
 from stonic_voice.screen import ScreenTools
 from stonic_voice.turns import EMPTY_TURN_CUE
 
@@ -132,6 +133,7 @@ class ClaudeAgentLLMService(LLMService):
         bridge: ToolBridge | None = None,
         screen: ScreenTools | None = None,
         floor: Floor | None = None,
+        people: People | None = None,
         parent_pid: int = 0,
         **kwargs: Any,
     ) -> None:
@@ -165,6 +167,7 @@ class ClaudeAgentLLMService(LLMService):
         self._held: list[tuple[str, dict[str, Any]]] | None = []
         # Baat-cheet ka ehsaas (floor.py). None = band (settings.toml [floor]).
         self._floor = floor
+        self._people = people
         self._parent_pid = parent_pid  # app ka process: us ki window "Stonic ki apni", us ka mic "hamara"
         self._watch: Any = None
 
@@ -355,6 +358,15 @@ class ClaudeAgentLLMService(LLMService):
         """
         self._brain.user_speaking(False)
         note = ""
+        speaker_note = ""
+        speaker = self._people.settle() if (self._people is not None and not is_opening_cue(text)) else None
+        if speaker is not None and speaker.is_stranger and self._people is not None and self._people.ignores_unknown:
+            logger.info("VoiceID: stranger speech ignored (unknown=ignore)")
+            self._owed = None
+            await self._channel.send({"type": "stonic-floor", "state": "quiet", "why": "stranger"})
+            return True
+        if speaker is not None and not speaker.is_owner:
+            speaker_note = f"[Speaker: {speaker.name} ({speaker.relation}) — can_work={speaker.can_work}, can_know={speaker.can_know}]"
         # Jumla kaam ke beech aaya: dimagh ise "kisi aur se" samjhe to kaam jari rehta hai.
         mid_job = self._brain.doing_work
         moment = await self._moment(text)
@@ -381,7 +393,7 @@ class ClaudeAgentLLMService(LLMService):
             note = CUT_IN
         if is_stop_request(text) and self._brain.jobs:
             note = f"{note}\n\n{JOBS_RUNNING.format(jobs='; '.join(self._brain.jobs))}".strip()
-        note = "\n\n".join(part for part in (moment, note) if part)
+        note = "\n\n".join(part for part in (speaker_note, moment, note) if part)
         await self._brain.say(text, note=note, mid_job=mid_job)
         self._owed, self._retries = text, 0
         return True

@@ -52,6 +52,7 @@ from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
@@ -71,6 +72,7 @@ from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
 from stonic_voice import errors, schedules
 from stonic_voice.bridge import AppChannel, ToolBridge
+from stonic_voice.people import People
 from stonic_voice.cloud import CloudSpeech, allow_plain_gateway, listen_http_options
 from stonic_voice.config import (
     AUDIO_IN_SAMPLE_RATE,
@@ -191,7 +193,7 @@ def agent_env(settings: Settings, home: str) -> dict[str, str]:
     return {**base_env(home), **auth}
 
 
-def build_agent_llm(settings: Settings, channel: AppChannel, bridge: ToolBridge | None) -> LLMService:
+def build_agent_llm(settings: Settings, channel: AppChannel, bridge: ToolBridge | None, people: People | None = None) -> LLMService:
     """Dimagh jo kaam bhi karta hai: Claude Agent SDK (agent.py)."""
     # Yahan import: SDK sirf isi raaste par chahiye, aur purane runtime (jis mein
     # SDK nahi) par baqi dimagh phir bhi chalte hain.
@@ -237,7 +239,7 @@ def build_agent_llm(settings: Settings, channel: AppChannel, bridge: ToolBridge 
     # Baat-cheet ka ehsaas (floor.py): "ye baat mujh se hai?" + khamoshi mein apna moqa.
     floor = Floor(settings.floor_limits) if settings.uses_floor else None
     return ClaudeAgentLLMService(
-        config=config, channel=channel, bridge=bridge, screen=build_screen(settings), floor=floor, parent_pid=parent_pid(),
+        config=config, channel=channel, bridge=bridge, screen=build_screen(settings), floor=floor, people=people, parent_pid=parent_pid(),
     )
 
 
@@ -309,7 +311,7 @@ def build_screen(settings: Settings) -> Any:
     )
 
 
-def build_llm(settings: Settings, channel: AppChannel | None = None, bridge: ToolBridge | None = None) -> LLMService:
+def build_llm(settings: Settings, channel: AppChannel | None = None, bridge: ToolBridge | None = None, people: People | None = None) -> LLMService:
     """Dimagh. Claude = agent (kaam bhi karta hai); baqi Pipecat ke apne services, sirf baat.
 
     Har dimagh ki library (anthropic, openai, groq…) usi raaste ke andar import
@@ -319,7 +321,7 @@ def build_llm(settings: Settings, channel: AppChannel | None = None, bridge: Too
     jati (thandi disk + antivirus par yehi sab se bara farq hai).
     """
     if settings.uses_agent:
-        return build_agent_llm(settings, channel or AppChannel(), bridge)
+        return build_agent_llm(settings, channel or AppChannel(), bridge, people=people)
     brain = settings.brain
     prompt = conversation_prompt(settings)
 
@@ -518,6 +520,30 @@ class SessionState:
 
 _sessions: dict[int, SessionState] = {}
 _next_id = 0
+_latest_people_payload: dict[str, Any] = {}
+_active_people: list[People] = []
+
+
+def set_people(payload: dict[str, Any]) -> None:
+    """Update enrolled Voice ID profiles for active and upcoming sessions."""
+    global _latest_people_payload
+    _latest_people_payload = dict(payload or {})
+    for p in list(_active_people):
+        p.update(_latest_people_payload)
+
+
+class _PeopleTap(FrameProcessor):
+    """Taps raw microphone audio frames for Voice ID verification."""
+
+    def __init__(self, people: People) -> None:
+        super().__init__()
+        self._people = people
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if isinstance(frame, InputAudioRawFrame):
+            self._people.feed_pcm(frame.audio, frame.sample_rate)
+        await self.push_frame(frame, direction)
 
 
 def active_sessions() -> list[SessionState]:
@@ -736,7 +762,9 @@ async def run_session(connection: SmallWebRTCConnection) -> None:
         # pehle hi kar chuka hota hai; VAD / Smart Turn ke models har session naye (~0.5 s).
         await asyncio.to_thread(preload_agent)
         user_params = await asyncio.to_thread(build_user_params, settings)
-        llm = build_llm(settings, channel, state.bridge)
+        session_people = People(_latest_people_payload)
+        _active_people.append(session_people)
+        llm = build_llm(settings, channel, state.bridge, people=session_people)
         state.llm = llm
 
         if settings.clip_ears:
@@ -756,7 +784,7 @@ async def run_session(connection: SmallWebRTCConnection) -> None:
         if watch_context is not None:
             watch_context(context)
 
-        processors = [transport.input(), stt, aggregators.user(), llm, tts, transport.output(), aggregators.assistant()]
+        processors = [transport.input(), _PeopleTap(session_people), stt, aggregators.user(), llm, tts, transport.output(), aggregators.assistant()]
 
         latency = UserBotLatencyObserver()
 
@@ -858,6 +886,8 @@ async def run_session(connection: SmallWebRTCConnection) -> None:
             except Exception as error:  # noqa: BLE001
                 logger.debug(f"Dimagh band karte hue: {error}")
         _sessions.pop(state.id, None)
+        if "session_people" in locals() and session_people in _active_people:
+            _active_people.remove(session_people)
         logger.info(
             f"Voice session {state.id} band — {state.turns} jawab, "
             f"aakhri {state.last_latency_ms} ms, {round(time.time() - state.started_at)} s"

@@ -25,6 +25,15 @@ function getService() {
     _service = createVoiceIdService({
       userDataDir,
       getOwnerName: () => resolveProfileName(userDataDir),
+      onChange: () => {
+        try {
+          const { getVoiceBetaManager } = require('./index');
+          const mgr = getVoiceBetaManager();
+          if (mgr && typeof mgr.onVoicesChanged === 'function') {
+            mgr.onVoicesChanged();
+          }
+        } catch {}
+      },
       broadcast: (channel, payload) => {
         for (const win of BrowserWindow.getAllWindows()) {
           if (!win.isDestroyed()) win.webContents.send(channel, payload);
@@ -37,6 +46,11 @@ function getService() {
 
 function registerVoiceIdHandlers({ getVoiceIdService } = {}) {
   const resolveService = () => (typeof getVoiceIdService === 'function' && getVoiceIdService()) || getService();
+  try {
+    const { getVoiceBetaManager } = require('./index');
+    const mgr = getVoiceBetaManager();
+    if (mgr && typeof mgr.setVoices === 'function') mgr.setVoices(resolveService());
+  } catch {}
   const handle = (channel, fn) => {
     try { ipcMain.removeHandler(channel); } catch {}
     ipcMain.handle(channel, fn);
@@ -53,4 +67,4 @@ function registerVoiceIdHandlers({ getVoiceIdService } = {}) {
   handle('voice-id:cancel', async (_ev, args = {}) => resolveService().cancel(args));
 }
 
-module.exports = { registerVoiceIdHandlers };
+module.exports = { registerVoiceIdHandlers, getVoiceIdService: getService };

@@ -30,7 +30,7 @@ function createLaunchAtLoginService({ app, userDataDir, isPackaged = false } = {
     }
     if (!isPackaged || !app || typeof app.getLoginItemSettings !== 'function') {
       const dev = readDev();
-      return { supported: true, enabled: dev.enabled, blockedBySystem: false, registered: dev.enabled, willLaunch: dev.enabled, devMode: true };
+      return { supported: true, enabled: dev.enabled, blockedBySystem: false, registered: dev.enabled, willLaunch: dev.enabled, dev: true, devMode: true };
     }
     try {
       const settings = app.getLoginItemSettings({ args: ['--startup'] });
@@ -62,12 +62,14 @@ function createLaunchAtLoginService({ app, userDataDir, isPackaged = false } = {
       });
       return { ok: true, state: getState() };
     } catch (err) {
-      return { ok: false, error: err?.message || 'set_login_failed', state: getState() };
+      return { ok: false, code: 'system', error: err?.message || 'set_login_failed', state: getState() };
     }
   }
 
   function getLaunchInfo() {
-    return { reason: launchReason, usedStartup };
+    const argv = Array.isArray(process.argv) ? process.argv : [];
+    const quiet = argv.includes('--stonic-quiet-launch') || argv.includes('--arial-quiet-launch') || argv.includes('--startup');
+    return { reason: launchReason, usedStartup, quiet };
   }
 
   function markStartupUsed() {

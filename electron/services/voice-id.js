@@ -3,6 +3,9 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { spawn } = require('child_process');
+const readline = require('readline');
+const voiceRuntime = require('./voice-runtime');
 
 function extractPcmEmbedding(pcmInput, bands = 16) {
   let samples;
@@ -84,9 +87,104 @@ function cosineSimilarity(a, b) {
   return d > 0 ? dot / d : 0;
 }
 
-function createVoiceIdService({ userDataDir, broadcast, getOwnerName } = {}) {
+function createVoiceIdService({ userDataDir, broadcast, getOwnerName, onChange } = {}) {
   const profilePath = path.join(userDataDir, 'voice-id.json');
   let activeTrial = null;
+  let _worker = null;
+  let _workerReady = null;
+  let _workerSeq = 0;
+  const _workerPending = new Map();
+
+  function _resolveWorkerScript() {
+    const server = voiceRuntime.resolveServerScript();
+    if (!server) return null;
+    const w = path.join(path.dirname(server), 'voice_worker.py');
+    return fs.existsSync(w) ? w : null;
+  }
+
+  function _stopWorker() {
+    const w = _worker;
+    _worker = null;
+    _workerReady = null;
+    for (const entry of _workerPending.values()) {
+      clearTimeout(entry.timer);
+      entry.resolve(null);
+    }
+    _workerPending.clear();
+    if (w) {
+      try { w.stdin.write(JSON.stringify({ cmd: 'quit' }) + '\n'); } catch {}
+      try { w.kill(); } catch {}
+    }
+  }
+
+  function _ensureWorker() {
+    if (_worker && _workerReady) return _workerReady;
+    const python = voiceRuntime.resolvePython();
+    const script = _resolveWorkerScript();
+    if (!python || !script) return Promise.resolve(false);
+    _workerReady = new Promise((resolve) => {
+      try {
+        const env = { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1' };
+        delete env.PYTHONHOME;
+        delete env.PYTHONPATH;
+        const child = spawn(python, [script], { cwd: userDataDir, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+        _worker = child;
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) { settled = true; resolve(false); }
+        }, 15000);
+        readline.createInterface({ input: child.stdout }).on('line', (line) => {
+          let msg;
+          try { msg = JSON.parse(line); } catch { return; }
+          if (msg.event === 'ready') {
+            if (!settled) { settled = true; clearTimeout(timer); resolve(true); }
+          } else if (msg.event === 'error' && !settled) {
+            settled = true; clearTimeout(timer); resolve(false);
+          } else if (msg.event === 'result' && msg.id !== undefined) {
+            const p = _workerPending.get(msg.id);
+            if (p) {
+              clearTimeout(p.timer);
+              _workerPending.delete(msg.id);
+              p.resolve(msg);
+            }
+          }
+        });
+        child.on('exit', () => {
+          if (_worker === child) _stopWorker();
+          if (!settled) { settled = true; clearTimeout(timer); resolve(false); }
+        });
+      } catch {
+        resolve(false);
+      }
+    });
+    return _workerReady;
+  }
+
+  async function extractOnnxEmbedding(pcmInput, rate = 16000) {
+    const ok = await _ensureWorker();
+    if (!ok || !_worker) return null;
+    let buf = null;
+    if (Buffer.isBuffer(pcmInput)) buf = pcmInput;
+    else if (pcmInput instanceof ArrayBuffer) buf = Buffer.from(pcmInput);
+    else if (ArrayBuffer.isView(pcmInput)) buf = Buffer.from(pcmInput.buffer, pcmInput.byteOffset, pcmInput.byteLength);
+    else return null;
+    if (!buf || buf.length < 3200) return null;
+    const id = ++_workerSeq;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        _workerPending.delete(id);
+        resolve(null);
+      }, 5000);
+      _workerPending.set(id, { resolve, timer });
+      try {
+        _worker.stdin.write(JSON.stringify({ id, cmd: 'embed', pcm: buf.toString('base64'), rate: Number(rate) || 16000 }) + '\n');
+      } catch {
+        clearTimeout(timer);
+        _workerPending.delete(id);
+        resolve(null);
+      }
+    });
+  }
 
   function resolveProfileOwnerName() {
     if (typeof getOwnerName === 'function') {
@@ -118,6 +216,30 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName } = {}) {
     if (typeof broadcast === 'function') {
       try { broadcast(channel, payload); } catch {}
     }
+    if (channel === 'voice-id:changed' && typeof onChange === 'function') {
+      try { onChange(forEngine()); } catch {}
+    }
+  }
+
+  function forEngine() {
+    const store = loadStore();
+    const p = store.owner;
+    const hasOwnerVec = Array.isArray(p?.embedding) && p.embedding.length === 256;
+    return {
+      on: Boolean(p?.enabled && hasOwnerVec),
+      unknown: p?.unknown || 'talk',
+      owner: hasOwnerVec ? { name: cleanLabel(p.label, 'You'), embedding: p.embedding } : null,
+      people: store.people
+        .filter((person) => Array.isArray(person.embedding) && person.embedding.length === 256)
+        .map((person) => ({
+          id: person.id,
+          name: person.name,
+          relation: person.relation || 'family',
+          canWork: person.canWork !== false,
+          canKnow: Boolean(person.canKnow),
+          embedding: person.embedding,
+        })),
+    };
   }
 
   function loadStore() {
@@ -234,12 +356,15 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName } = {}) {
     return { ok: true, lesson, trial: activeTrial.trial, secs: activeTrial.secs };
   }
 
-  function audio({ lesson, pcm, rate = 16000 } = {}) {
+  async function audio({ lesson, pcm, rate = 16000 } = {}) {
     if (!activeTrial) return { ok: false, error: 'no_active_trial' };
     if (lesson && activeTrial.lesson && lesson !== activeTrial.lesson) {
       return { ok: false, error: 'stale_lesson' };
     }
-    const vec = extractPcmEmbedding(pcm);
+    const onnxRes = await extractOnnxEmbedding(pcm, rate);
+    const vec = onnxRes && onnxRes.ok && onnxRes.accepted && Array.isArray(onnxRes.vector)
+      ? onnxRes.vector
+      : (onnxRes && onnxRes.ok && !onnxRes.accepted ? null : extractPcmEmbedding(pcm));
     const elapsedSec = Math.max(0, (Date.now() - activeTrial.startedAt) / 1000);
     if (!vec) {
       emit('voice-id:teach', {
@@ -266,7 +391,7 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName } = {}) {
       const score = cosineSimilarity(vec, profile.embedding);
       return { ok: true, accepted: true, matched: score >= 0.82, confidence: Number(score.toFixed(4)), rate };
     }
-    const isDone = activeTrial.vectors.length >= minFrames && elapsedMs >= 2000;
+    const isDone = activeTrial.vectors.length >= 6 && elapsedMs >= 2500;
     let learnedId = null;
     if (isDone) {
       if (activeTrial.isNewPerson && activeTrial.label && activeTrial.label !== 'Owner') {
@@ -311,35 +436,27 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName } = {}) {
     return { ok: true, accepted: true, frames: activeTrial ? activeTrial.vectors.length : minFrames, progress, rate };
   }
 
-  function set({ label = 'Owner', enabled = true, on, unknown } = {}) {
-    const nextEnabled = on !== undefined ? Boolean(on) : Boolean(enabled);
+  function set({ label = 'Owner', enabled, on, unknown } = {}) {
     if (!activeTrial || !activeTrial.vectors.length) {
       const existing = loadProfile();
       if (!existing) {
-        if (on !== undefined || unknown !== undefined) {
-          saveProfile({
-            version: 1,
-            label: cleanLabel(label, 'You'),
-            enabled: nextEnabled,
-            unknown: unknown || 'talk',
-            embedding: [],
-            frames: 0,
-            updatedAt: new Date().toISOString(),
-          });
-          return { ok: true, status: status(), ...status() };
-        }
-        return { ok: false, error: 'no_audio_captured' };
+        return { ok: false, error: 'not_enrolled', status: status(), ...status() };
       }
+      const hasExplicitToggle = on !== undefined || enabled !== undefined;
+      const nextEnabled = hasExplicitToggle ? Boolean(on !== undefined ? on : enabled) : Boolean(existing.enabled);
       const next = {
         ...existing,
-        label: cleanLabel(label || existing.label, 'You'),
+        label: cleanLabel(label && label !== 'Owner' ? label : existing.label, 'You'),
         enabled: nextEnabled,
         unknown: unknown !== undefined ? String(unknown) : (existing.unknown || 'talk'),
         updatedAt: new Date().toISOString(),
       };
       saveProfile(next);
-      return { ok: true, status: status(), ...status() };
+      const st = status();
+      emit('voice-id:changed', st);
+      return { ok: true, status: st, ...st };
     }
+    const nextEnabled = on !== undefined ? Boolean(on) : (enabled !== undefined ? Boolean(enabled) : true);
     const dims = activeTrial.vectors[0].length;
     const avg = new Array(dims).fill(0);
     for (const v of activeTrial.vectors) {
@@ -416,7 +533,7 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName } = {}) {
     return { ok: true };
   }
 
-  return { status, support, prepare, begin, audio, set, change, forget, cancel, extractPcmEmbedding, cosineSimilarity };
+  return { status, support, prepare, begin, audio, set, change, forget, cancel, forEngine, extractPcmEmbedding, cosineSimilarity };
 }
 
 module.exports = { createVoiceIdService, extractPcmEmbedding, cosineSimilarity };

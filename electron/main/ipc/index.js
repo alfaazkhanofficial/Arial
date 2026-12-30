@@ -215,6 +215,12 @@ function setVoiceBetaManager(mgr) {
   if (_mainWindow && _voiceBetaManager?.setWindow) {
     _voiceBetaManager.setWindow(_mainWindow);
   }
+  if (_voiceBetaManager?.setVoices) {
+    try {
+      const { getVoiceIdService } = require('./voice-id-handlers');
+      _voiceBetaManager.setVoices(getVoiceIdService());
+    } catch {}
+  }
 }
 function getFileMemoryService() { return _fileMemoryService; }
 function setFileMemoryService(svc) { _fileMemoryService = svc; }

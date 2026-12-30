@@ -254,6 +254,8 @@ async def configure(request: Request):
     try:
         payload = await request.json()
         settings = set_app_config(payload)
+        if isinstance(payload, dict) and isinstance(payload.get("people"), dict):
+            pipeline.set_people(payload.get("people"))
     except ConfigError as error:
         return refuse(400, error.code, str(error))
     except ValueError:
@@ -261,6 +263,19 @@ async def configure(request: Request):
     pipeline.config_received()
     _log_start_timing(payload.get("timing") if isinstance(payload, dict) else None)
     return {"ok": True, "missing": missing_keys(settings), "config": settings.public()}
+
+
+@app.post("/beta/people")
+async def configure_people(request: Request):
+    """Enrolled Voice ID profiles & speaker filtering rules."""
+    try:
+        body = await request.json()
+    except ValueError:
+        return refuse(400, "bad_request", "JSON parha nahi gaya")
+    if not isinstance(body, dict):
+        return refuse(400, "bad_request", "object chahiye")
+    pipeline.set_people(body)
+    return {"ok": True}
 
 
 def _log_start_timing(timing: Any) -> None:

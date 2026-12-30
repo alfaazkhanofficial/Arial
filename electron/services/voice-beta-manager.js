@@ -71,6 +71,7 @@ const { killProcessTree } = require('./computer-runtime');
 const webSearch = require('./web-search');
 const activeCharacterService = require('./active-character');
 const { sanitizeLegacyIdentityText } = require('./arial-identity');
+const { expandPromptMarkers } = require('./prompt-markers');
 
 const DEFAULT_GEMINI_KEY = process.env.GEMINI_API_KEY || '';
 
@@ -374,6 +375,30 @@ class VoiceBetaManager {
   /** User ki skills (services/skills/library.js) — engine ko har session / kaam par taaza. */
   setSkills(library) { this.skills = library || null; }
 
+  /** Voice ID service (services/voice-id.js) — speaker recognition & filtering. */
+  setVoices(service) { this.voices = service || null; }
+
+  async onVoicesChanged() {
+    if (!this.child || this.state !== 'ready') return { ok: true, pushed: false };
+    const people = this._peoplePayload();
+    if (!people) return { ok: true, pushed: false };
+    try {
+      await this._request('POST', '/beta/people', people);
+      return { ok: true, pushed: true };
+    } catch {
+      return { ok: false, pushed: false };
+    }
+  }
+
+  _peoplePayload() {
+    if (!this.voices || typeof this.voices.forEngine !== 'function') return null;
+    try {
+      return this.voices.forEngine() || null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Push-to-talk (services/push-to-talk.js): 'ptt' par engine baari khud nahi kaat-ta, app batati hai. */
   setListenMode(getMode) { this.listenMode = typeof getMode === 'function' ? getMode : null; }
 
@@ -621,7 +646,7 @@ class VoiceBetaManager {
   _characterPayload(character) {
     const rawName = clean(character?.name, 60);
     const safeName = /^(ania|stonic(?:\s+ai)?)$/i.test(rawName) ? 'ARIAL' : rawName;
-    const rawPrompt = clean(character?.prompt, MAX_PROMPT_CHARS);
+    const rawPrompt = clean(expandPromptMarkers(character?.prompt), MAX_PROMPT_CHARS);
     return {
       id: CHARACTER_ID.test(String(character?.id || '')) ? String(character.id).toLowerCase() : 'custom',
       name: safeName,
@@ -645,13 +670,13 @@ class VoiceBetaManager {
       .filter((turn) => turn && (turn.role === 'user' || turn.role === 'assistant') && clean(turn.text, MAX_HISTORY_TURN_CHARS))
       .slice(-MAX_HISTORY_TURNS)
       .map((turn) => ({ role: turn.role, text: clean(turn.text, MAX_HISTORY_TURN_CHARS) }));
-    const awareness = clean(agent.awareness, MAX_AWARENESS_CHARS);
+    const awareness = clean(expandPromptMarkers(agent.awareness), MAX_AWARENESS_CHARS);
     // Nayi yaadash: SDK ki auto memory ka folder — sirf jab FileMemoryService
     // ka asal folder ho. Na mile to field hi nahi (engine yaadash band rakhta hai).
     const memoryDir = this._memoryDir(agent.memory_dir);
     return {
       tools,
-      memory: clean(agent.memory, MAX_AGENT_MEMORY_CHARS),
+      memory: clean(expandPromptMarkers(agent.memory), MAX_AGENT_MEMORY_CHARS),
       ...(memoryDir ? { memory_dir: memoryDir } : null),
       user_name: clean(agent.user_name, 60),
       // Awareness band ho to field hi nahi jati (prompt pehle jaisa).
@@ -672,6 +697,7 @@ class VoiceBetaManager {
   _enginePayload(config, character, cloud = null, agent = null) {
     const extra = this._agentPayload(agent);
     const skills = this._skillsPayload();
+    const people = this._peoplePayload();
     if (cloud) {
       // Cloud par haath sirf tab jab gateway dimagh Claude de (wohi kaam karta
       // hai). Nishana Claude ka apna: UI-TARS user ki OpenRouter key maangta hai.
@@ -687,6 +713,7 @@ class VoiceBetaManager {
         clip: this._clipEars(config, cloud),
         ...(extra ? { agent: extra } : null),
         ...(skills ? { skills } : null),
+        ...(people ? { people } : null),
       };
     }
     const provider = this._provider(config);
@@ -715,6 +742,7 @@ class VoiceBetaManager {
       clip: this._clipEars(config, null),
       ...(extra ? { agent: extra } : null),
       ...(skills ? { skills } : null),
+      ...(people ? { people } : null),
     };
   }
 
@@ -1260,7 +1288,7 @@ class VoiceBetaManager {
   async visualRun({ run, kind, system, prompt } = {}) {
     const runId = String(run || '');
     const visualKind = String(kind || '');
-    const systemText = typeof system === 'string' ? system.trim() : '';
+    const systemText = typeof system === 'string' ? expandPromptMarkers(system.trim()) : '';
     const promptText = typeof prompt === 'string' ? prompt.trim() : '';
     if (!WORK_ID.test(runId) || !VISUAL_KINDS.has(visualKind) || !systemText || !promptText) return { ok: false, code: 'bad_request' };
     if (systemText.length > MAX_VISUAL_SYSTEM_CHARS) return { ok: false, code: 'bad_request', message: 'system prompt too long' };
@@ -1312,7 +1340,7 @@ class VoiceBetaManager {
    */
   async visualWarm({ kind, system } = {}) {
     const visualKind = String(kind || '');
-    const systemText = typeof system === 'string' ? system.trim() : '';
+    const systemText = typeof system === 'string' ? expandPromptMarkers(system.trim()) : '';
     if (!VISUAL_KINDS.has(visualKind) || !systemText || systemText.length > MAX_VISUAL_SYSTEM_CHARS) return { ok: false, code: 'bad_request' };
     if (!this.child || this.state !== 'ready') return { ok: true, warmed: false };
     const config = this._read();
@@ -1420,7 +1448,7 @@ class VoiceBetaManager {
    */
   async worldRun({ run, system, prompt } = {}) {
     const runId = String(run || '');
-    const systemText = typeof system === 'string' ? system.trim() : '';
+    const systemText = typeof system === 'string' ? expandPromptMarkers(system.trim()) : '';
     const promptText = typeof prompt === 'string' ? prompt.trim() : '';
     if (!WORK_ID.test(runId) || !systemText || !promptText) return { ok: false, code: 'bad_request' };
     if (systemText.length > MAX_WORLD_SYSTEM_CHARS) return { ok: false, code: 'bad_request', message: 'system prompt too long' };

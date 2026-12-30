@@ -52,11 +52,18 @@ function createAiLanguageService({ userDataDir, broadcast } = {}) {
   }
 
   function getState() {
+    const mapped = LANGUAGE_OPTIONS.map((o) => ({
+      ...o,
+      id: o.code,
+      script: /^(ur|hi|ar|fa|bn|pa)/i.test(o.code) ? 'roman' : 'native',
+    }));
+    const current = mapped.find((o) => o.id === choice) || mapped[0];
     return {
       choice,
-      options: LANGUAGE_OPTIONS,
-      languages: LANGUAGE_OPTIONS,
-      featured: LANGUAGE_OPTIONS.filter((o) => o.featured),
+      language: current && current.id !== 'auto' ? current : null,
+      options: mapped,
+      languages: mapped,
+      featured: mapped.filter((o) => o.featured),
     };
   }
 

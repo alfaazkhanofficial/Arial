@@ -4,6 +4,14 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
+let _nativeImage = null;
+function getNativeImage() {
+  if (!_nativeImage) {
+    try { _nativeImage = require('electron').nativeImage; } catch { _nativeImage = null; }
+  }
+  return _nativeImage;
+}
+
 function cosineSimilarity(a, b) {
   if (!Array.isArray(a) || !Array.isArray(b) || !a.length || a.length !== b.length) return 0;
   let dot = 0;
@@ -18,6 +26,48 @@ function cosineSimilarity(a, b) {
   }
   const denom = Math.sqrt(normA) * Math.sqrt(normB);
   return denom > 0 ? dot / denom : 0;
+}
+
+function encodeImageDataUrl(imgPath, mimeType, maxSide) {
+  const ni = getNativeImage();
+  if (ni && maxSide && Number(maxSide) > 0) {
+    try {
+      const img = ni.createFromPath(imgPath);
+      if (!img.isEmpty()) {
+        const sz = img.getSize();
+        const side = Number(maxSide);
+        const resized = Math.max(sz.width, sz.height) > side
+          ? (sz.width >= sz.height ? img.resize({ width: side }) : img.resize({ height: side }))
+          : img;
+        const jpg = resized.toJPEG(86);
+        return `data:image/jpeg;base64,${jpg.toString('base64')}`;
+      }
+    } catch {}
+  }
+  const b64 = fs.readFileSync(imgPath).toString('base64');
+  return `data:${mimeType || 'image/png'};base64,${b64}`;
+}
+
+function resolveRawImageBuffer(image) {
+  if (!image) return { buffer: null, mimeType: 'image/png' };
+  if (Buffer.isBuffer(image)) return { buffer: image, mimeType: 'image/png' };
+  if (typeof image === 'object') {
+    if (typeof image.path === 'string' && image.path && fs.existsSync(image.path)) {
+      const ext = path.extname(image.path).toLowerCase();
+      const mimeType = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.webp' ? 'image/webp' : 'image/png';
+      return { buffer: fs.readFileSync(image.path), mimeType };
+    }
+    const str = typeof image.data === 'string' ? image.data : (typeof image.dataUrl === 'string' ? image.dataUrl : '');
+    if (str) return resolveRawImageBuffer(str);
+    return { buffer: null, mimeType: 'image/png' };
+  }
+  const str = String(image);
+  const m = /^data:([^;]+);base64,(.+)$/s.exec(str);
+  if (m) {
+    return { buffer: Buffer.from(m[2], 'base64'), mimeType: m[1] || 'image/png' };
+  }
+  const raw = str.replace(/^data:[^;]+;base64,/, '');
+  return { buffer: Buffer.from(raw, 'base64'), mimeType: 'image/png' };
 }
 
 function createVisualMemoryService({ userDataDir, openExternalPath, broadcast } = {}) {
@@ -46,14 +96,51 @@ function createVisualMemoryService({ userDataDir, openExternalPath, broadcast } 
     fs.writeFileSync(file, JSON.stringify(arr, null, 2), 'utf8');
   }
 
+  function findPhoto(items, { path: p = '', id = '' } = {}) {
+    if (p) {
+      const normP = path.resolve(String(p)).toLowerCase();
+      const hit = items.find((i) => i.id === p || i.fileName === p || (i.imagePath && path.resolve(i.imagePath).toLowerCase() === normP));
+      if (hit) return hit;
+    }
+    if (id) return items.find((i) => i.id === id) || null;
+    return null;
+  }
+
+  function formatPhotoItem(item) {
+    const itemPath = item.imagePath || (item.fileName ? path.join(baseDir, item.fileName) : item.id);
+    const desc = item.description !== undefined ? item.description : (item.title || '');
+    const body = item.body !== undefined ? item.body : (item.story || '');
+    return {
+      id: item.id,
+      path: itemPath,
+      imagePath: itemPath,
+      fileName: item.fileName || '',
+      title: item.title || desc || 'Visual Memory',
+      description: desc,
+      body,
+      story: body,
+      people: item.people || [],
+      feeling: item.feeling || '',
+      tags: item.tags || [],
+      loose: Boolean(item.loose),
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt,
+    };
+  }
+
   function status() {
     const photos = readJsonArray(photosIndexPath);
     const faces = readJsonArray(facesIndexPath);
+    const owner = faces[0] || null;
     return {
       ok: true,
       dir: baseDir,
+      photos: photos.length,
       photoCount: photos.length,
       faceCount: faces.length,
+      face: owner
+        ? { known: true, name: owner.name, since: owner.createdAt }
+        : { known: false },
     };
   }
 
@@ -62,67 +149,81 @@ function createVisualMemoryService({ userDataDir, openExternalPath, broadcast } 
     const t = String(tag || '').trim().toLowerCase();
     const p = String(person || '').trim().toLowerCase();
     const items = readJsonArray(photosIndexPath).filter((item) => {
-      const hay = `${item.title || ''} ${item.story || item.description || ''} ${item.feeling || ''} ${(item.people || []).join(' ')} ${(item.tags || []).join(' ')}`.toLowerCase();
+      const hay = `${item.title || ''} ${item.description || ''} ${item.body || ''} ${item.story || ''} ${item.feeling || ''} ${(item.people || []).join(' ')} ${(item.tags || []).join(' ')}`.toLowerCase();
       if (q && !hay.includes(q)) return false;
       if (t && !(item.tags || []).some((x) => String(x).toLowerCase() === t)) return false;
       if (p && !(item.people || []).some((x) => String(x).toLowerCase() === p)) return false;
       return true;
     });
-    return { ok: true, photos: items };
+    return { ok: true, photos: items.map(formatPhotoItem) };
   }
 
-  function thumbnail({ id = '' } = {}) {
+  function thumbnail({ path: p = '', id = '', side = 0 } = {}) {
     const items = readJsonArray(photosIndexPath);
-    const item = items.find((i) => i.id === id);
+    const item = findPhoto(items, { path: p, id });
     if (!item || !item.fileName) return { ok: false, error: 'not_found' };
     const imgPath = path.join(baseDir, item.fileName);
     if (!fs.existsSync(imgPath)) return { ok: false, error: 'file_missing' };
-    const b64 = fs.readFileSync(imgPath).toString('base64');
     return {
       ok: true,
       id: item.id,
-      dataUrl: `data:${item.mimeType || 'image/png'};base64,${b64}`,
+      path: item.imagePath || imgPath,
+      dataUrl: encodeImageDataUrl(imgPath, item.mimeType, side),
     };
   }
 
-  function savePhoto({ image = '', title = '', story = '', people = [], feeling = '', tags = [], mimeType = 'image/png' } = {}) {
+  function savePhoto({ image = '', title = '', description, body, story = '', people = [], feeling = '', tags = [], mimeType = '', loose = false } = {}) {
     ensureDirs();
     const id = crypto.randomUUID();
-    const ext = /jpe?g/i.test(mimeType) ? 'jpg' : /webp/i.test(mimeType) ? 'webp' : 'png';
+    const resolved = resolveRawImageBuffer(image);
+    const finalMime = mimeType || resolved.mimeType || 'image/png';
+    const ext = /jpe?g/i.test(finalMime) ? 'jpg' : /webp/i.test(finalMime) ? 'webp' : 'png';
     const fileName = `${id}.${ext}`;
-    if (image) {
-      const raw = String(image).replace(/^data:[^;]+;base64,/, '');
-      fs.writeFileSync(path.join(baseDir, fileName), Buffer.from(raw, 'base64'));
+    const fullPath = path.join(baseDir, fileName);
+    if (resolved.buffer && resolved.buffer.length > 0) {
+      fs.writeFileSync(fullPath, resolved.buffer);
     }
     const now = new Date().toISOString();
+    const descStr = String(description !== undefined ? description : title || '').trim();
+    const bodyStr = String(body !== undefined ? body : story || '').trim();
     const entry = {
       id,
-      fileName: image ? fileName : '',
-      imagePath: image ? path.join(baseDir, fileName) : '',
-      title: String(title || '').trim() || 'Visual Memory',
-      story: String(story || '').trim(),
+      fileName: resolved.buffer ? fileName : '',
+      imagePath: resolved.buffer ? fullPath : '',
+      title: descStr || 'Visual Memory',
+      description: descStr,
+      body: bodyStr,
+      story: bodyStr,
       people: Array.isArray(people) ? people.map((x) => String(x).trim()).filter(Boolean) : [],
       feeling: String(feeling || '').trim(),
       tags: Array.isArray(tags) ? tags.map((x) => String(x).trim()).filter(Boolean) : [],
-      mimeType,
+      loose: Boolean(loose),
+      mimeType: finalMime,
       createdAt: now,
       updatedAt: now,
     };
     const items = readJsonArray(photosIndexPath);
     items.unshift(entry);
     writeJsonArray(photosIndexPath, items);
-    return { ok: true, photo: entry };
+    const formatted = formatPhotoItem(entry);
+    return { ok: true, path: formatted.path, photo: formatted };
   }
 
-  function updatePhoto({ id = '', title, story, people, feeling, tags } = {}) {
+  function updatePhoto({ path: p = '', id = '', title, description, body, story, people, feeling, tags } = {}) {
     const items = readJsonArray(photosIndexPath);
-    const idx = items.findIndex((i) => i.id === id);
-    if (idx < 0) return { ok: false, error: 'not_found' };
+    const target = findPhoto(items, { path: p, id });
+    if (!target) return { ok: false, error: 'not_found' };
+    const idx = items.findIndex((i) => i.id === target.id);
     const cur = items[idx];
+    const nextDesc = description !== undefined ? String(description).trim() : (title !== undefined ? String(title).trim() : (cur.description ?? cur.title ?? ''));
+    const nextBody = body !== undefined ? String(body).trim() : (story !== undefined ? String(story).trim() : (cur.body ?? cur.story ?? ''));
     const next = {
       ...cur,
-      title: title !== undefined ? String(title).trim() || cur.title : cur.title,
-      story: story !== undefined ? String(story).trim() : cur.story || '',
+      title: nextDesc || cur.title || 'Visual Memory',
+      description: nextDesc,
+      body: nextBody,
+      story: nextBody,
+      loose: false,
       people: Array.isArray(people) ? people.map((x) => String(x).trim()).filter(Boolean) : cur.people || [],
       feeling: feeling !== undefined ? String(feeling).trim() : cur.feeling || '',
       tags: Array.isArray(tags) ? tags.map((x) => String(x).trim()).filter(Boolean) : cur.tags || [],
@@ -130,27 +231,43 @@ function createVisualMemoryService({ userDataDir, openExternalPath, broadcast } 
     };
     items[idx] = next;
     writeJsonArray(photosIndexPath, items);
-    return { ok: true, photo: next };
+    const formatted = formatPhotoItem(next);
+    return { ok: true, path: formatted.path, photo: formatted };
   }
 
-  function forgetPhoto({ id = '' } = {}) {
+  function forgetPhoto({ path: p = '', id = '' } = {}) {
     const items = readJsonArray(photosIndexPath);
-    const target = items.find((i) => i.id === id);
-    if (target?.fileName) {
+    const target = findPhoto(items, { path: p, id });
+    if (!target) return { ok: false, error: 'not_found' };
+    if (target.fileName) {
       try { fs.unlinkSync(path.join(baseDir, target.fileName)); } catch {}
     }
-    writeJsonArray(photosIndexPath, items.filter((i) => i.id !== id));
+    writeJsonArray(photosIndexPath, items.filter((i) => i.id !== target.id));
     return { ok: true };
   }
 
-  async function openPhoto({ id = '' } = {}) {
+  async function openPhoto({ path: p = '', id = '' } = {}) {
     const items = readJsonArray(photosIndexPath);
-    const target = items.find((i) => i.id === id);
-    const targetPath = target?.imagePath || baseDir;
-    if (typeof openExternalPath === 'function') {
-      await openExternalPath(targetPath);
+    const target = findPhoto(items, { path: p, id });
+    if (!target) {
+      if (p && fs.existsSync(String(p)) && typeof openExternalPath === 'function') {
+        await openExternalPath(String(p));
+        return { ok: true, path: String(p) };
+      }
+      return { ok: false, error: 'not_found' };
     }
-    return { ok: true, path: targetPath };
+    const imgPath = target.imagePath || (target.fileName ? path.join(baseDir, target.fileName) : '');
+    const dataUrl = imgPath && fs.existsSync(imgPath) ? encodeImageDataUrl(imgPath, target.mimeType, 0) : '';
+    const formatted = formatPhotoItem(target);
+    return {
+      ok: true,
+      id: formatted.id,
+      path: formatted.path,
+      dataUrl,
+      title: formatted.title,
+      description: formatted.description,
+      body: formatted.body,
+    };
   }
 
   function notifyFacesChanged() {
@@ -164,17 +281,27 @@ function createVisualMemoryService({ userDataDir, openExternalPath, broadcast } 
       ...rest,
       hasEmbedding: Array.isArray(embedding) && embedding.length > 0,
     }));
+    const owner = faces[0] || null;
+    const self = owner
+      ? {
+          id: owner.id,
+          name: owner.name,
+          since: owner.createdAt,
+          photo: Boolean(owner.photoFile),
+        }
+      : null;
     return {
       ok: true,
-      hasFace: faces.length > 0,
-      face: faces[0] || null,
+      self,
+      hasFace: Boolean(owner),
+      face: owner,
       enrolledCount: faces.length,
       faces,
     };
   }
 
-  function faceEnroll({ name = '', embedding = [], templates, photo = '', image = '', mimeType = 'image/png' } = {}) {
-    const cleanName = String(name || '').trim() || 'Owner';
+  function faceEnroll({ name = '', embedding = [], templates, photo = '', image = '', mimeType = 'image/png', memory } = {}) {
+    const cleanName = String(name || '').trim() || 'My face';
     let vec = Array.isArray(embedding) && embedding.length >= 4 ? embedding.map(Number) : null;
     if (!vec && Array.isArray(templates) && templates.length > 0) {
       const first = Array.isArray(templates[0]) ? templates[0] : (Array.isArray(templates[0]?.embedding) ? templates[0].embedding : null);
@@ -196,14 +323,21 @@ function createVisualMemoryService({ userDataDir, openExternalPath, broadcast } 
     ensureDirs();
     const id = crypto.randomUUID();
     const rawImg = photo || image;
+    const resolved = resolveRawImageBuffer(rawImg);
     let photoFile = '';
-    if (rawImg) {
-      const ext = /jpe?g/i.test(mimeType) ? 'jpg' : 'png';
+    if (resolved.buffer && resolved.buffer.length > 0) {
+      const finalMime = mimeType || resolved.mimeType || 'image/png';
+      const ext = /jpe?g/i.test(finalMime) ? 'jpg' : 'png';
       photoFile = `${id}.${ext}`;
-      const raw = String(rawImg).replace(/^data:[^;]+;base64,/, '');
-      fs.writeFileSync(path.join(facesDir, photoFile), Buffer.from(raw, 'base64'));
+      fs.writeFileSync(path.join(facesDir, photoFile), resolved.buffer);
     }
-    const faces = readJsonArray(facesIndexPath);
+    const existingFaces = readJsonArray(facesIndexPath);
+    // Replace existing owner entry when re-enrolling so self stays single primary profile
+    for (const old of existingFaces) {
+      if (old?.photoFile) {
+        try { fs.unlinkSync(path.join(facesDir, old.photoFile)); } catch {}
+      }
+    }
     const record = {
       id,
       name: cleanName,
@@ -211,23 +345,67 @@ function createVisualMemoryService({ userDataDir, openExternalPath, broadcast } 
       photoFile,
       createdAt: new Date().toISOString(),
     };
-    faces.push(record);
-    writeJsonArray(facesIndexPath, faces);
+    writeJsonArray(facesIndexPath, [record]);
+
+    let albumSaved = false;
+    if (memory !== false && resolved.buffer && resolved.buffer.length > 0) {
+      try {
+        const memTitle = cleanName === 'My face' ? 'My face' : `${cleanName}'s face`;
+        savePhoto({
+          image: rawImg,
+          title: memTitle,
+          description: memTitle,
+          body: 'Their own face, taken with the webcam so ARIAL knows how they look.',
+          people: cleanName !== 'My face' ? [cleanName] : [],
+          tags: ['face', 'camera'],
+          mimeType: resolved.mimeType,
+        });
+        albumSaved = true;
+      } catch {}
+    }
+
     notifyFacesChanged();
     const st = faceStatus();
     return {
       ...st,
       ok: true,
-      album: true,
-      face: { id: record.id, name: record.name, photoFile: record.photoFile, createdAt: record.createdAt },
+      album: albumSaved,
     };
   }
 
-  function identify({ embedding = [], threshold = 0.78 } = {}) {
-    if (!Array.isArray(embedding) || embedding.length < 4) {
-      return { ok: false, matched: false, error: 'invalid_embedding' };
-    }
+  function identify({ frames, embedding = [], threshold = 0.78 } = {}) {
     const faces = readJsonArray(facesIndexPath);
+    if (!faces.length) {
+      return { ok: true, enrolled: false, known: [], unknown: 0, unclear: 0, faces: 0, matched: false, score: 0, face: null };
+    }
+    if (Array.isArray(frames)) {
+      const knownSet = new Set();
+      let unknown = 0;
+      let unclear = 0;
+      for (const frame of frames) {
+        const vec = Array.isArray(frame) ? frame : (frame?.embedding || frame?.vector || frame?.descriptor);
+        if (!Array.isArray(vec) || vec.length < 4) {
+          unclear += 1;
+          continue;
+        }
+        let best = null;
+        let bestScore = -1;
+        for (const face of faces) {
+          const score = cosineSimilarity(vec, face.embedding);
+          if (score > bestScore) {
+            bestScore = score;
+            best = face;
+          }
+        }
+        if (best && bestScore >= threshold) knownSet.add(best.name);
+        else unknown += 1;
+      }
+      const known = [...knownSet];
+      return { ok: true, enrolled: true, known, unknown, unclear, faces: faces.length, matched: known.length > 0 };
+    }
+    if (!Array.isArray(embedding) || embedding.length < 4) {
+      return { ok: false, enrolled: true, known: [], unknown: 0, unclear: 1, faces: faces.length, matched: false, error: 'invalid_embedding' };
+    }
     let best = null;
     let bestScore = -1;
     for (const face of faces) {
@@ -240,6 +418,11 @@ function createVisualMemoryService({ userDataDir, openExternalPath, broadcast } 
     const matched = Boolean(best && bestScore >= threshold);
     return {
       ok: true,
+      enrolled: true,
+      known: matched ? [best.name] : [],
+      unknown: matched ? 0 : 1,
+      unclear: 0,
+      faces: faces.length,
       matched,
       score: Number(Math.max(0, bestScore).toFixed(4)),
       face: matched ? { id: best.id, name: best.name } : null,
@@ -250,7 +433,8 @@ function createVisualMemoryService({ userDataDir, openExternalPath, broadcast } 
     const cleanName = String(name || '').trim();
     if (!cleanName) return { ok: false, error: 'missing_name' };
     const faces = readJsonArray(facesIndexPath);
-    const idx = faces.findIndex((f) => f.id === id);
+    if (!faces.length) return { ok: false, error: 'not_found' };
+    const idx = id ? faces.findIndex((f) => f.id === id) : 0;
     if (idx < 0) return { ok: false, error: 'not_found' };
     faces[idx] = { ...faces[idx], name: cleanName, updatedAt: new Date().toISOString() };
     writeJsonArray(facesIndexPath, faces);
@@ -260,22 +444,33 @@ function createVisualMemoryService({ userDataDir, openExternalPath, broadcast } 
 
   function faceForget({ id = '' } = {}) {
     const faces = readJsonArray(facesIndexPath);
+    if (!id) {
+      for (const f of faces) {
+        if (f?.photoFile) {
+          try { fs.unlinkSync(path.join(facesDir, f.photoFile)); } catch {}
+        }
+      }
+      writeJsonArray(facesIndexPath, []);
+      notifyFacesChanged();
+      return { ok: true };
+    }
     const target = faces.find((f) => f.id === id);
     if (target?.photoFile) {
       try { fs.unlinkSync(path.join(facesDir, target.photoFile)); } catch {}
     }
-    writeJsonArray(facesIndexPath, faces.filter((f) => f.id !== id));
+    const remaining = target ? faces.filter((f) => f.id !== target.id) : faces;
+    writeJsonArray(facesIndexPath, remaining);
     notifyFacesChanged();
     return { ok: true };
   }
 
-  function facePhoto({ id = '' } = {}) {
+  function facePhoto({ id = '', side = 0 } = {}) {
     const faces = readJsonArray(facesIndexPath);
-    const target = faces.find((f) => f.id === id);
+    const target = id ? faces.find((f) => f.id === id) : faces[0];
     if (!target || !target.photoFile) return { ok: false, error: 'not_found' };
     const p = path.join(facesDir, target.photoFile);
     if (!fs.existsSync(p)) return { ok: false, error: 'file_missing' };
-    return { ok: true, dataUrl: `data:image/png;base64,${fs.readFileSync(p).toString('base64')}` };
+    return { ok: true, dataUrl: encodeImageDataUrl(p, 'image/png', side) };
   }
 
   return {

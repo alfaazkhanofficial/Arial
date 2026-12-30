@@ -60,12 +60,15 @@ function createChatIndex({ chatHistory } = {}) {
     return { ok: true, matches: results.slice(0, Math.max(1, Number(limit) || 20)) };
   }
 
-  function autoRecall({ prompt = '', chatId = '', limit = 6 } = {}) {
-    const res = search({ query: prompt, chatId, limit });
-    return {
-      ok: true,
-      recalled: res.matches.filter((m) => m.score >= 0.4),
-    };
+  function autoRecall({ prompt = '', text = '', chatId = '', limit = 6 } = {}) {
+    const q = String(text || prompt || '').trim();
+    if (!q) return { ok: true, note: null, recalled: [] };
+    const res = search({ query: q, chatId, limit });
+    const recalled = res.matches.filter((m) => m.score >= 0.4);
+    const note = recalled.length
+      ? recalled.map((m) => `[${m.role}] ${m.text}`).join('\n')
+      : null;
+    return { ok: true, note, recalled };
   }
 
   return { search, autoRecall };
