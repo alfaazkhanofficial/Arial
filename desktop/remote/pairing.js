@@ -73,20 +73,19 @@ class PairingManager {
 
   createPairingSession({ force = false } = {}) {
     const id = this.identityStore.getOrCreate();
-    if (
-      !force &&
-      this.activeSession &&
-      !this.activeSession.used &&
-      !this.activeSession.pendingRequest &&
-      this.activeSession.qrUrl?.startsWith(this.remoteHost) &&
-      Date.now() < this.activeSession.expiresAt - 30_000
-    ) {
-      return {
-        pcId: id.pcId,
-        pcKeyHash: id.pcKeyHash,
-        qrUrl: this.activeSession.qrUrl,
-        expiresAt: this.activeSession.expiresAt,
-      };
+    if (!force && this.activeSession && !this.activeSession.used) {
+      const hasPending = Boolean(this.activeSession.pendingRequest);
+      const stillFresh =
+        this.activeSession.qrUrl?.startsWith(this.remoteHost) &&
+        Date.now() < this.activeSession.expiresAt - 30_000;
+      if (hasPending || stillFresh) {
+        return {
+          pcId: id.pcId,
+          pcKeyHash: id.pcKeyHash,
+          qrUrl: this.activeSession.qrUrl,
+          expiresAt: this.activeSession.expiresAt,
+        };
+      }
     }
     const secretBytes = crypto.randomBytes(32);
     const secretB64 = toBase64Url(secretBytes);

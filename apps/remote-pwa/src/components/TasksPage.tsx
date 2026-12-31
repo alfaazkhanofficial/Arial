@@ -92,7 +92,21 @@ export const TasksPage: React.FC<TasksPageProps> = ({ todos, deviceId, onBack, o
   const [detailTodo, setDetailTodo] = useState<NoteItem | null>(null);
 
   const todayStart = startOfDay(new Date());
-  const parsed = useMemo(() => (draft.trim() ? chrono.parse(draft) : []), [draft]);
+  const parsed = useMemo(() => {
+    const raw = draft.trim();
+    if (!raw) return [];
+    const normalized = raw
+      .replace(/\baaj\b/gi, 'today')
+      .replace(/\bkal\b/gi, 'tomorrow')
+      .replace(/\bparso\b/gi, 'in 2 days')
+      .replace(/\bsubah\b/gi, '9am')
+      .replace(/\bdopahar\b/gi, '1pm')
+      .replace(/\bshaam\b/gi, '6pm')
+      .replace(/\braat\b/gi, '9pm')
+      .replace(/\bdawn\b/gi, '6am')
+      .replace(/\bsunset\b/gi, '6pm');
+    return chrono.parse(normalized);
+  }, [draft]);
 
   const effectiveDue = useMemo(() => {
     if (pickedDate) {

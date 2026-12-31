@@ -78,6 +78,19 @@ class ArialRemoteCoordinator {
       },
     });
 
+    this.relay.on('status', (st) => {
+      if (!st?.connected) return;
+      const sess = this.pairing?.activeSession;
+      if (sess && !sess.used && Date.now() < sess.expiresAt) {
+        const id = this.identity.getOrCreate();
+        this.relay.send({
+          type: 'pair.open',
+          pcId: id.pcId,
+          pcPublicKey: id.publicKeySpki,
+          ttlMs: Math.max(5000, sess.expiresAt - Date.now()),
+        });
+      }
+    });
     this.relay.on('pair-request', (req) => this.pairing.verifyPairRequest(req));
     this.relay.on('signal', (msg) => {
       if (!this.pairing.isRemoteEnabled()) return;
@@ -218,7 +231,12 @@ class ArialRemoteCoordinator {
         const res = this.getCharacters();
         return this.sendToDevice(deviceId, 'character.list', Array.isArray(res) ? { characters: res } : (res || { characters: [] }), env.id);
       }
-      case 'character.set': return this.sendToDevice(deviceId, 'character.set', { character: this.setCharacter(env.payload.characterId) }, env.id);
+      case 'character.set': {
+        const payload = env.payload?.look
+          ? { characterId: env.payload.characterId, look: env.payload.look }
+          : env.payload.characterId;
+        return this.sendToDevice(deviceId, 'character.set', { character: this.setCharacter(payload) }, env.id);
+      }
       case 'avatar.set': this.setAvatar(Boolean(env.payload.enabled)); return this.sendToDevice(deviceId, 'avatar.set', { enabled: Boolean(env.payload.enabled) }, env.id);
       case 'call.start': {
         const res = this.voice.startCall(deviceId, { forceMoveFromPc: Boolean(env.payload.moveFromPc) });
@@ -304,6 +322,16 @@ class ArialRemoteCoordinator {
       case 'automations.list': return this.sendToDevice(deviceId, 'automations.list', { items: this.routines.list() }, env.id);
       case 'automations.save': this.routines.save(env.payload.item); return this.sendToDevice(deviceId, 'automations.list', { items: this.routines.list() }, env.id);
       case 'automations.delete': this.routines.remove(env.payload.id); return this.sendToDevice(deviceId, 'automations.list', { items: this.routines.list() }, env.id);
+      case 'automations.run': {
+        const target = this.routines.list().find((r) => r.id === env.payload.id);
+        if (!target) return this.sendToDevice(deviceId, 'error', { code: 'not_found', message: 'Routine not found' }, env.id);
+        this.runBrain({ text: `[Routine: ${target.name}]\n${target.prompt}`, attachments: [] })
+          .then((text) => {
+            if (text) this.sendToDevice(deviceId, 'automations.triggered', { id: target.id, name: target.name, text }, env.id);
+          })
+          .catch(() => {});
+        return null;
+      }
       case 'confirm.response': this.permissions.resolveConfirmation(env.payload.confirmId, env.payload.approved, { spokenOnly: Boolean(env.payload.spokenOnly) }); return null;
       default: return this.sendToDevice(deviceId, 'error', { code: 'unsupported', message: `Unsupported type: ${env.type}` }, env.id);
     }

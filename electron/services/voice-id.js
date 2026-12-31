@@ -7,6 +7,41 @@ const { spawn } = require('child_process');
 const readline = require('readline');
 const voiceRuntime = require('./voice-runtime');
 
+function toInt16Buffer(pcmInput) {
+  if (Buffer.isBuffer(pcmInput)) return pcmInput;
+  if (pcmInput instanceof ArrayBuffer) return Buffer.from(pcmInput);
+  if (pcmInput instanceof Int16Array) return Buffer.from(pcmInput.buffer, pcmInput.byteOffset, pcmInput.byteLength);
+  if (ArrayBuffer.isView(pcmInput)) return Buffer.from(pcmInput.buffer, pcmInput.byteOffset, pcmInput.byteLength);
+  if (Array.isArray(pcmInput) && pcmInput.length > 0) {
+    const first = Number(pcmInput[0]);
+    if (Math.abs(first) <= 1.5 && pcmInput.some((v) => Math.abs(v) > 0 && Math.abs(v) <= 1.0)) {
+      const out = Buffer.alloc(pcmInput.length * 2);
+      for (let i = 0; i < pcmInput.length; i += 1) {
+        const s = Math.max(-1, Math.min(1, Number(pcmInput[i]) || 0));
+        out.writeInt16LE(s < 0 ? Math.round(s * 32768) : Math.round(s * 32767), i * 2);
+      }
+      return out;
+    }
+    const out = Buffer.alloc(pcmInput.length * 2);
+    for (let i = 0; i < pcmInput.length; i += 1) {
+      out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(Number(pcmInput[i]) || 0))), i * 2);
+    }
+    return out;
+  }
+  return null;
+}
+
+function computePcmRms(buf) {
+  if (!buf || buf.length < 2) return 0;
+  const count = Math.floor(buf.length / 2);
+  let sum = 0;
+  for (let i = 0; i < count; i += 1) {
+    const s = buf.readInt16LE(i * 2) / 32768;
+    sum += s * s;
+  }
+  return Math.sqrt(sum / Math.max(1, count));
+}
+
 function extractPcmEmbedding(pcmInput, bands = 16) {
   let samples;
   if (Buffer.isBuffer(pcmInput)) {
@@ -341,6 +376,8 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName, onChange }
       isNewPerson: Boolean(relation && relation !== 'owner'),
       secs: Math.max(1, Number(secs) || 4),
       vectors: [],
+      pcmChunks: [],
+      pcmBytes: 0,
       startedAt: Date.now(),
     };
     emit('voice-id:teach', {
@@ -361,28 +398,56 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName, onChange }
     if (lesson && activeTrial.lesson && lesson !== activeTrial.lesson) {
       return { ok: false, error: 'stale_lesson' };
     }
-    const onnxRes = await extractOnnxEmbedding(pcm, rate);
+    const chunkBuf = toInt16Buffer(pcm);
+    if (!chunkBuf || chunkBuf.length < 64) {
+      return { ok: true, accepted: false, reason: 'silence_or_short', frames: activeTrial.vectors.length };
+    }
+    const chunkRms = computePcmRms(chunkBuf);
+    activeTrial.pcmChunks.push(chunkBuf);
+    activeTrial.pcmBytes += chunkBuf.length;
+
+    const minWindowBytes = Math.max(8000, Math.round((Number(rate) || 16000) * 0.5) * 2);
+    if (activeTrial.pcmBytes < minWindowBytes) {
+      if (chunkRms >= 0.002) {
+        emit('voice-id:teach', {
+          lesson: activeTrial.lesson,
+          phase: 'hearing',
+          secs: Number(Math.min(activeTrial.secs * 0.9, (Date.now() - activeTrial.startedAt) / 1000).toFixed(2)),
+          need: activeTrial.secs,
+          progress: Math.min(0.95, activeTrial.vectors.length / 4),
+          level: Math.min(1, chunkRms * 10),
+          speaking: true,
+          learned: false,
+        });
+      }
+      return { ok: true, accepted: true, buffered: true, frames: activeTrial.vectors.length };
+    }
+
+    const windowBuf = Buffer.concat(activeTrial.pcmChunks, activeTrial.pcmBytes);
+    activeTrial.pcmChunks = [];
+    activeTrial.pcmBytes = 0;
+
+    const onnxRes = await extractOnnxEmbedding(windowBuf, rate);
     const vec = onnxRes && onnxRes.ok && onnxRes.accepted && Array.isArray(onnxRes.vector)
       ? onnxRes.vector
-      : (onnxRes && onnxRes.ok && !onnxRes.accepted ? null : extractPcmEmbedding(pcm));
-    const elapsedSec = Math.max(0, (Date.now() - activeTrial.startedAt) / 1000);
+      : (onnxRes && onnxRes.ok && !onnxRes.accepted ? null : extractPcmEmbedding(windowBuf));
     if (!vec) {
       emit('voice-id:teach', {
         lesson: activeTrial.lesson,
         phase: 'hearing',
-        secs: Number(Math.min(activeTrial.secs * 0.9, activeTrial.vectors.length * 0.12).toFixed(2)),
+        secs: Number(Math.min(activeTrial.secs * 0.9, activeTrial.vectors.length * 0.45).toFixed(2)),
         need: activeTrial.secs,
-        progress: Math.min(0.95, activeTrial.vectors.length / 8),
-        level: 0.05,
-        speaking: false,
+        progress: Math.min(0.95, activeTrial.vectors.length / 4),
+        level: Math.min(1, Math.max(0.05, chunkRms * 8)),
+        speaking: chunkRms >= 0.002,
         learned: false,
       });
       return { ok: true, accepted: false, reason: 'silence_or_short', frames: activeTrial.vectors.length };
     }
     activeTrial.vectors.push(vec);
-    const minFrames = 35;
+    const minFrames = 4;
     const elapsedMs = Date.now() - activeTrial.startedAt;
-    const progress = Math.min(1, Math.min(activeTrial.vectors.length / minFrames, elapsedMs / 2000));
+    const progress = Math.min(1, Math.min(activeTrial.vectors.length / minFrames, elapsedMs / 2200));
     const heardSecs = Math.min(activeTrial.secs, progress * activeTrial.secs);
 
     if (activeTrial.trial === 'verify') {
@@ -391,7 +456,7 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName, onChange }
       const score = cosineSimilarity(vec, profile.embedding);
       return { ok: true, accepted: true, matched: score >= 0.82, confidence: Number(score.toFixed(4)), rate };
     }
-    const isDone = activeTrial.vectors.length >= 6 && elapsedMs >= 2500;
+    const isDone = activeTrial.vectors.length >= minFrames && elapsedMs >= 2200;
     let learnedId = null;
     if (isDone) {
       if (activeTrial.isNewPerson && activeTrial.label && activeTrial.label !== 'Owner') {

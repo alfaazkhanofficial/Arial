@@ -64,6 +64,7 @@ const { DesktopPresence } = require('./services/desktop-presence');
 const { GestureControl } = require('./services/gesture-control');
 const { RemoteServer } = require('./services/remote-server');
 const { ArialRemoteCoordinator } = require('../desktop/remote');
+const { syncPairingPopupCard } = require('./services/pair-popup');
 
 let mainWindow = null;
 let appTray = null;
@@ -489,8 +490,11 @@ app.whenReady().then(async () => {
           const list = Object.entries(activeCharSvc.KNOWN_CHARACTERS || {}).map(([id, c]) => ({ id, ...c }));
           return { characters: list, activeCharacterId: active.characterId, look: active.look || 'waves' };
         },
-        setCharacter: (id) => {
-          const updated = activeCharSvc.setActiveCharacter({ characterId: id });
+        setCharacter: (payload) => {
+          const next = typeof payload === 'string'
+            ? { characterId: payload }
+            : { characterId: payload?.characterId, look: payload?.look };
+          const updated = activeCharSvc.setActiveCharacter(next);
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('active-character-changed', updated);
           return updated;
         },
@@ -499,12 +503,14 @@ app.whenReady().then(async () => {
       setRemoteCoordinator(remoteCoordinator);
       const pushCloudStatus = () => {
         if (mainWindow && !mainWindow.isDestroyed()) {
+          const pendingPair = remoteCoordinator.pairing.activeSession?.pendingRequest || null;
           mainWindow.webContents.send('remote:cloud-status', {
             enabled: remoteCoordinator.pairing.isRemoteEnabled(),
             relayConnected: Boolean(remoteCoordinator.relay?.connected),
             devices: remoteCoordinator.pairing.listDevices(),
-            pendingPair: remoteCoordinator.pairing.activeSession?.pendingRequest || null,
+            pendingPair,
           });
+          syncPairingPopupCard(mainWindow, pendingPair);
         }
       };
       remoteCoordinator.relay.on('status', pushCloudStatus);

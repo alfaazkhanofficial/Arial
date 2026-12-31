@@ -100,6 +100,7 @@ interface AutomationsPageProps {
   onBack: () => void;
   onSaveRoutine: (r: RoutineItem) => void;
   onDeleteRoutine: (id: string) => void;
+  onRunRoutine?: (r: RoutineItem) => void;
 }
 
 export const AutomationsPage: React.FC<AutomationsPageProps> = ({
@@ -107,6 +108,7 @@ export const AutomationsPage: React.FC<AutomationsPageProps> = ({
   onBack,
   onSaveRoutine,
   onDeleteRoutine,
+  onRunRoutine,
 }) => {
   const [menuId, setMenuId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -253,6 +255,19 @@ export const AutomationsPage: React.FC<AutomationsPageProps> = ({
 
                     {menuId === r.id && (
                       <div className="flex overflow-hidden border-t border-white/[0.06] bg-[#05080a]">
+                        {onRunRoutine && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMenuId(null);
+                              onRunRoutine(r);
+                            }}
+                            className="flex flex-1 items-center justify-center gap-1.5 py-3.5 text-[13px] font-medium text-j-cyan active:bg-white/[0.04]"
+                          >
+                            <ZapIcon className="h-[15px] w-[15px]" strokeWidth={1.75} />
+                            Run now
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => openEdit(r)}

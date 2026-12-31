@@ -141,17 +141,31 @@ function registerRemoteHandlers({ getRemoteServer, getRemoteCoordinator } = {}) 
   safeHandle('remote:cloud-create-pairing', async (_event, opts = {}) => {
     const coord = getRemoteCoordinator?.();
     if (!coord) return { ok: false };
+    if (!coord.pairing.isRemoteEnabled()) coord.setRemoteEnabled(true);
     if (typeof coord.ensureRelayStarted === 'function') await coord.ensureRelayStarted();
+    const session = coord.pairing.createPairingSession({ force: Boolean(opts?.force) });
     if (!coord.relay?.connected && coord.relay?.relayUrl) {
       coord.relay.stopped = false;
       coord.relay._connect?.();
       await new Promise((resolve) => {
-        const timer = setTimeout(resolve, 2500);
-        coord.relay.once('status', (st) => { if (st?.connected) { clearTimeout(timer); resolve(); } });
+        if (coord.relay.connected) return resolve();
+        const timer = setTimeout(resolve, 5000);
+        const onStatus = (st) => {
+          if (st?.connected) {
+            clearTimeout(timer);
+            coord.relay.removeListener('status', onStatus);
+            resolve();
+          }
+        };
+        coord.relay.on('status', onStatus);
       });
     }
-    const session = coord.pairing.createPairingSession({ force: Boolean(opts?.force) });
-    coord.relay?.send?.({ type: 'pair.open', pcId: session.pcId, pcPublicKey: coord.identity.getOrCreate().publicKeySpki, ttlMs: 120_000 });
+    coord.relay?.send?.({
+      type: 'pair.open',
+      pcId: session.pcId,
+      pcPublicKey: coord.identity.getOrCreate().publicKeySpki,
+      ttlMs: Math.max(5000, session.expiresAt - Date.now()),
+    });
     return await buildCloudStatus(coord, session);
   });
 
@@ -160,7 +174,32 @@ function registerRemoteHandlers({ getRemoteServer, getRemoteCoordinator } = {}) 
     if (!coord) return { ok: false };
     const res = coord.pairing.resolvePairing(Boolean(approved));
     if (res.ok) {
-      coord.relay?.send?.({ type: 'pair.result', approved: Boolean(res.approved), deviceId: res.deviceId, publicKey: res.publicKey, name: res.name });
+      const payload = {
+        type: 'pair.result',
+        approved: Boolean(res.approved),
+        deviceId: res.deviceId,
+        publicKey: res.publicKey,
+        name: res.name,
+        pcName: coord.pairing?.state?.pcName || 'ARIAL — Windows',
+      };
+      if (!coord.relay?.connected && coord.relay?.relayUrl) {
+        coord.relay.stopped = false;
+        coord.relay._connect?.();
+        await new Promise((resolve) => {
+          if (coord.relay.connected) return resolve();
+          const timer = setTimeout(resolve, 4000);
+          const onSt = (st) => {
+            if (st?.connected) {
+              clearTimeout(timer);
+              coord.relay.removeListener('status', onSt);
+              resolve();
+            }
+          };
+          coord.relay.on('status', onSt);
+        });
+      }
+      coord.relay?.send?.(payload);
+      try { coord.relay?.emit?.('status', { connected: Boolean(coord.relay?.connected) }); } catch {}
     }
     return { ...res, status: await buildCloudStatus(coord) };
   });

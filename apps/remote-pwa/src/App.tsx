@@ -31,6 +31,7 @@ import { ChatPage } from './components/ChatPage';
 import { TasksPage } from './components/TasksPage';
 import { NoteEditorPage, NotesPage } from './components/NotesPages';
 import { AutomationsPage } from './components/AutomationsPage';
+import { WelcomeOverlay } from './components/WelcomeOverlay';
 import {
   ConfirmActionModal,
   HowCallsWorkSheet,
@@ -113,6 +114,14 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<'all' | 'character'>('all');
   const [howCallsOpen, setHowCallsOpen] = useState(false);
+  const [welcomeOpen, setWelcomeOpen] = useState(() => {
+    try {
+      if (window.location.hash.includes('pc=')) return false;
+      return window.localStorage.getItem('arial-remote-welcome:v1') !== '1';
+    } catch {
+      return false;
+    }
+  });
 
   // Call overlay
   const [inCall, setInCall] = useState(false);
@@ -1395,10 +1404,10 @@ export default function App() {
         />
       )}
 
-      {page === 'tasks' && pairedPc && (
+      {page === 'tasks' && (
         <TasksPage
           todos={todos}
-          deviceId={pairedPc.deviceId}
+          deviceId={pairedPc?.deviceId || 'local'}
           onBack={() => setPage('home')}
           onSaveTodo={pushItem}
           onToggleTodo={toggleTodoWithUndo}
@@ -1406,7 +1415,7 @@ export default function App() {
         />
       )}
 
-      {page === 'notes' && pairedPc && (
+      {page === 'notes' && (
         <NotesPage
           notes={notes}
           onBack={() => setPage('home')}
@@ -1421,7 +1430,7 @@ export default function App() {
               updated_at: Date.now(),
               deleted_at: null,
               rev: 0,
-              origin_device: pairedPc.deviceId,
+              origin_device: pairedPc?.deviceId || 'local',
             });
             setPage('note-editor');
           }}
@@ -1450,6 +1459,7 @@ export default function App() {
           onBack={() => setPage('home')}
           onSaveRoutine={saveRoutine}
           onDeleteRoutine={deleteRoutine}
+          onRunRoutine={(r) => sendCtrl('automations.run', { id: r.id })}
         />
       )}
 
@@ -1546,6 +1556,7 @@ export default function App() {
         onSetLook={(lk) => {
           setLook(lk);
           idbSet('char_cache', { characters, activeCharId, look: lk }).catch(() => {});
+          sendCtrl('character.set', { characterId: activeCharId, look: lk });
         }}
         onToggleAvatar={() => {
           const next = !avatarOn;
@@ -1555,6 +1566,7 @@ export default function App() {
         onRequestNotifications={async () => {
           if (typeof Notification !== 'undefined') setNotifStatus(await Notification.requestPermission());
         }}
+        onReplayWelcome={() => setWelcomeOpen(true)}
         onUnpair={async () => {
           disconnectRelay();
           await idbClearAll();
@@ -1580,6 +1592,19 @@ export default function App() {
           setUndoToast(null);
         }}
         onDismiss={() => setUndoToast(null)}
+      />
+
+      <WelcomeOverlay
+        open={welcomeOpen}
+        charName={charName}
+        pcOnline={pcOnline}
+        hologramSrc={hologramSrc}
+        avatarEnabled={avatarOn}
+        onComplete={(action) => {
+          try { window.localStorage.setItem('arial-remote-welcome:v1', '1'); } catch {}
+          setWelcomeOpen(false);
+          if (action === 'call' && pcOnline) startCall(false);
+        }}
       />
     </>
   );

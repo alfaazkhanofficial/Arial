@@ -46,6 +46,7 @@
     "automations.list": { "required": [] },
     "automations.save": { "required": ["item"] },
     "automations.delete": { "required": ["id"] },
+    "automations.run": { "required": ["id"] },
     "automations.triggered": { "required": ["name", "text"] },
     "task.stop": { "required": [] }
   },

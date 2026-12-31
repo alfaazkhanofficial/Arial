@@ -281,6 +281,7 @@ interface SettingsDialogProps {
   onSetLook: (look: 'waves' | 'bob' | 'silk') => void;
   onToggleAvatar: () => void;
   onRequestNotifications: () => void;
+  onReplayWelcome?: () => void;
   onUnpair: () => void;
   onClose: () => void;
 }
@@ -300,6 +301,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   onSetLook,
   onToggleAvatar,
   onRequestNotifications,
+  onReplayWelcome,
   onUnpair,
   onClose,
 }) => {
@@ -427,6 +429,19 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 <span>Push alerts</span>
                 <span className="font-mono text-[11px] uppercase tracking-wider text-j-cyan">{notifStatus}</span>
               </button>
+              {onReplayWelcome && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onReplayWelcome();
+                  }}
+                  className="flex h-11 w-full items-center justify-between rounded-xl border border-white/10 bg-white/[0.04] px-4 text-[13.5px] font-medium text-white/85"
+                >
+                  <span>Welcome walkthrough</span>
+                  <span className="font-mono text-[11px] uppercase tracking-wider text-white/50">Replay</span>
+                </button>
+              )}
               {paired && (
                 <button
                   type="button"

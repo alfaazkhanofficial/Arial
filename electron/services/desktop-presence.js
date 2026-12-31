@@ -533,6 +533,7 @@ class DesktopPresence {
   }
 
   _destroyOverlay() {
+    if (this._dragTimer) { clearInterval(this._dragTimer); this._dragTimer = null; }
     const win = this.overlay;
     this.overlay = null;
     this.overlayLoaded = false;
@@ -974,6 +975,62 @@ class DesktopPresence {
 
   _sendWallpaperPower() {
     this._sendTo(this.wallpaper, 'presence:wallpaper-power', { battery: this.onBattery });
+  }
+
+  drag(payload = {}) {
+    const phase = String(payload?.phase || '');
+    const win = this.overlay;
+    if (phase === 'start') {
+      if (this._dragTimer) { clearInterval(this._dragTimer); this._dragTimer = null; }
+      if (!win || win.isDestroyed()) return { ok: false };
+      let bounds;
+      let cursor;
+      try {
+        bounds = win.getBounds();
+        cursor = screen.getCursorScreenPoint();
+        win.setIgnoreMouseEvents(false);
+      } catch {
+        return { ok: false };
+      }
+      const offsetX = cursor.x - bounds.x;
+      const offsetY = cursor.y - bounds.y;
+      const startedAt = Date.now();
+      this._dragTimer = setInterval(() => {
+        if (!win || win.isDestroyed() || Date.now() - startedAt > 15000) {
+          clearInterval(this._dragTimer);
+          this._dragTimer = null;
+          return;
+        }
+        try {
+          const cur = screen.getCursorScreenPoint();
+          const target = clampToArea(
+            { x: cur.x - offsetX, y: cur.y - offsetY, width: bounds.width, height: bounds.height },
+            virtualBounds()
+          );
+          win.setPosition(Math.round(target.x), Math.round(target.y));
+          this._sendWallpaperFocus();
+        } catch {}
+      }, 16);
+      if (this._dragTimer.unref) this._dragTimer.unref();
+      return { ok: true };
+    }
+    if (phase === 'end') {
+      if (this._dragTimer) { clearInterval(this._dragTimer); this._dragTimer = null; }
+      if (win && !win.isDestroyed()) {
+        try {
+          const [x, y] = win.getPosition();
+          this.prefs.position = { x, y };
+          this._save();
+          this._sendWallpaperFocus();
+        } catch {}
+      }
+      return { ok: true };
+    }
+    return { ok: true };
+  }
+
+  layoutAck() {
+    return { ok: true };
   }
 
   // ── Chhoti cheezein ───────────────────────────────────────────────────────

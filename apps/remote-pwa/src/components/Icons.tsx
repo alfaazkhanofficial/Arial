@@ -115,6 +115,14 @@ export const Volume2Icon = (p: IconProps) => (
   </Svg>
 );
 
+export const VolumeXIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+    <line x1="22" x2="16" y1="9" y2="15" />
+    <line x1="16" x2="22" y1="9" y2="15" />
+  </Svg>
+);
+
 export const BluetoothIcon = (p: IconProps) => (
   <Svg {...p}>
     <path d="m7 7 10 10-5 5V2l5 5L7 17" />

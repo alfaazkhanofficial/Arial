@@ -49,6 +49,7 @@ class RelayClient extends EventEmitter {
 
   _connect() {
     if (this.stopped || !this.relayUrl) return;
+    if (this.ws && (this.ws.readyState === 0 || this.ws.readyState === 1)) return;
     const id = this.identityStore.getOrCreate();
     const wsBase = this.relayUrl.replace(/^http(s?):/, 'ws$1:');
     const url = `${wsBase}/v1/pc/${encodeURIComponent(id.pcId)}/ws?role=pc`;

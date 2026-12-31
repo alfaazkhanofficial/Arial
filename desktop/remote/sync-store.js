@@ -12,20 +12,31 @@ function openSqlite(dbPath) {
     const db = new BetterSqlite3(dbPath);
     db.pragma('journal_mode = WAL');
     return { db, mode: 'better-sqlite3' };
-  } catch {
+  } catch {}
+  try {
     const { DatabaseSync } = require('node:sqlite');
     const db = new DatabaseSync(dbPath);
     db.exec('PRAGMA journal_mode = WAL;');
     return { db, mode: 'node-sqlite' };
-  }
+  } catch {}
+  return { db: null, mode: 'json' };
 }
 
 class RemoteSyncStore {
   constructor({ dbPath } = {}) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    this.dbPath = dbPath;
+    this.jsonPath = `${dbPath}.json`;
     const { db, mode } = openSqlite(dbPath);
     this.db = db;
     this.mode = mode;
+
+    if (this.mode === 'json') {
+      this._items = new Map();
+      this._loadJson();
+      return;
+    }
+
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS items (
         id TEXT PRIMARY KEY,
@@ -55,14 +66,57 @@ class RemoteSyncStore {
     }
   }
 
+  _loadJson() {
+    try {
+      if (fs.existsSync(this.jsonPath)) {
+        const arr = JSON.parse(fs.readFileSync(this.jsonPath, 'utf8'));
+        if (Array.isArray(arr)) {
+          for (const row of arr) {
+            if (row && row.id) this._items.set(String(row.id), row);
+          }
+        }
+      }
+    } catch {}
+  }
+
+  _saveJson() {
+    try {
+      fs.writeFileSync(this.jsonPath, JSON.stringify([...this._items.values()], null, 2), 'utf8');
+    } catch {}
+  }
+
   _nextRev() {
+    if (this.mode === 'json') {
+      let maxRev = 0;
+      for (const r of this._items.values()) {
+        if (Number(r.rev || 0) > maxRev) maxRev = Number(r.rev || 0);
+      }
+      return maxRev + 1;
+    }
     const row = this.db.prepare('SELECT COALESCE(MAX(rev), 0) AS maxRev FROM items').get();
     return Number(row?.maxRev || 0) + 1;
   }
 
   pullSince(sinceRev = 0) {
-    const rows = this.db.prepare('SELECT * FROM items WHERE rev > ? ORDER BY rev ASC').all(Number(sinceRev) || 0);
-    const maxRev = rows.length ? rows[rows.length - 1].rev : (Number(sinceRev) || 0);
+    const since = Number(sinceRev) || 0;
+    if (this.mode === 'json') {
+      const rows = [...this._items.values()]
+        .filter((r) => Number(r.rev || 0) > since)
+        .sort((a, b) => Number(a.rev || 0) - Number(b.rev || 0));
+      const maxRev = rows.length ? Number(rows[rows.length - 1].rev || 0) : since;
+      return {
+        rev: maxRev,
+        items: rows.map((r) => ({
+          ...r,
+          done: Boolean(r.done),
+          pinned: Boolean(r.pinned),
+          focus: Boolean(r.focus),
+          recurrence: r.recurrence ?? null,
+        })),
+      };
+    }
+    const rows = this.db.prepare('SELECT * FROM items WHERE rev > ? ORDER BY rev ASC').all(since);
+    const maxRev = rows.length ? rows[rows.length - 1].rev : since;
     return {
       rev: maxRev,
       items: rows.map((r) => ({
@@ -76,6 +130,60 @@ class RemoteSyncStore {
   }
 
   pushItems(incomingItems = [], originDevice = 'phone') {
+    if (this.mode === 'json') {
+      const changed = [];
+      let nextRev = this._nextRev();
+      for (const item of incomingItems) {
+        if (!item || !item.id) continue;
+        const existing = this._items.get(String(item.id));
+        const incomingUpdated = Number(item.updated_at || Date.now());
+        if (existing && existing.origin_device !== originDevice && Number(existing.rev || 0) > Number(item.base_rev || 0)) {
+          const incomingWins = incomingUpdated >= Number(existing.updated_at || 0);
+          const losingBody = incomingWins ? existing.body : String(item.body || '');
+          const winningBody = incomingWins ? String(item.body || '') : existing.body;
+          if (losingBody && losingBody !== winningBody) {
+            const conflictRow = {
+              id: crypto.randomUUID(),
+              kind: 'note',
+              title: `${existing.title || item.title || 'Note'} (Conflicted copy)`,
+              body: losingBody,
+              due_at: null,
+              done: false,
+              pinned: false,
+              focus: false,
+              recurrence: null,
+              updated_at: Date.now(),
+              deleted_at: null,
+              rev: nextRev++,
+              origin_device: 'pc',
+            };
+            this._items.set(conflictRow.id, conflictRow);
+            changed.push({ ...conflictRow });
+          }
+          if (!incomingWins) continue;
+        }
+        const row = {
+          id: String(item.id),
+          kind: item.kind === 'todo' ? 'todo' : 'note',
+          title: String(item.title || ''),
+          body: String(item.body || ''),
+          due_at: item.due_at ?? null,
+          done: Boolean(item.done),
+          pinned: Boolean(item.pinned),
+          focus: Boolean(item.focus),
+          recurrence: item.recurrence ? String(item.recurrence) : null,
+          updated_at: incomingUpdated,
+          deleted_at: item.deleted_at ?? null,
+          rev: nextRev++,
+          origin_device: String(item.origin_device || originDevice),
+        };
+        this._items.set(row.id, row);
+        changed.push({ ...row });
+      }
+      this._saveJson();
+      return { rev: this._nextRev() - 1, items: changed };
+    }
+
     const selectStmt = this.db.prepare('SELECT * FROM items WHERE id = ?');
     const upsertStmt = this.db.prepare(`
       INSERT INTO items (id, kind, title, body, due_at, done, pinned, focus, recurrence, updated_at, deleted_at, rev, origin_device)
@@ -138,10 +246,24 @@ class RemoteSyncStore {
   }
 
   purgeExpiredTombstones(now = Date.now()) {
+    if (this.mode === 'json') {
+      const cutoff = now - TOMBSTONE_TTL_MS;
+      let removed = 0;
+      for (const [id, r] of this._items.entries()) {
+        if (r.deleted_at != null && Number(r.deleted_at) < cutoff) {
+          this._items.delete(id);
+          removed += 1;
+        }
+      }
+      if (removed > 0) this._saveJson();
+      return removed;
+    }
     return this.db.prepare('DELETE FROM items WHERE deleted_at IS NOT NULL AND deleted_at < ?').run(now - TOMBSTONE_TTL_MS).changes;
   }
 
-  close() { this.db.close(); }
+  close() {
+    if (this.db) this.db.close();
+  }
 }
 
 module.exports = { RemoteSyncStore, TOMBSTONE_TTL_MS };

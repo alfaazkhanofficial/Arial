@@ -10,7 +10,7 @@
 
 Created by **Alfaaz Khan** ([@TezBuilds](https://www.youtube.com/@TezBuilds))
 
-[![Version](https://img.shields.io/badge/ARIAL_OS-v3.1.28_Gen_1-00f0ff?style=for-the-badge&labelColor=060b14)](https://github.com/alfaazkhanofficial/Arial/releases)
+[![Version](https://img.shields.io/badge/ARIAL_OS-v3.1.29_Gen_1-00f0ff?style=for-the-badge&labelColor=060b14)](https://github.com/alfaazkhanofficial/Arial/releases)
 [![Platform](https://img.shields.io/badge/Windows-10_%2F_11_x64-38bdf8?style=for-the-badge&labelColor=060b14)](electron-builder.json)
 [![Architecture](https://img.shields.io/badge/Engine-BYOK_Local--First-10b981?style=for-the-badge&labelColor=060b14)](#ai-engine--local-prompt-architecture)
 [![Voice ID](https://img.shields.io/badge/Voice_ID-ONNX_256--Dim-8b5cf6?style=for-the-badge&labelColor=060b14)](#onnx-voice-recognition--speaker-filtering)
@@ -22,7 +22,15 @@ Created by **Alfaaz Khan** ([@TezBuilds](https://www.youtube.com/@TezBuilds))
 
 ---
 
-> **ARIAL OS Gen 1 (`v3.1.28`)** is a 100% self-contained, local-first AI desktop operating layer built with Electron, React, and a Pipecat + Claude Agent SDK Python runtime. Powered entirely by **your own API keys (BYOK)** — zero subscriptions, zero cloud lock-in, and complete on-device privacy for your voiceprints, face templates, memories, and chats.
+> **ARIAL OS Gen 1 (`v3.1.29`)** is a 100% self-contained, local-first AI desktop operating layer built with Electron, React, and a Pipecat + Claude Agent SDK Python runtime. Powered entirely by **your own API keys (BYOK)** — zero subscriptions, zero cloud lock-in, and complete on-device privacy for your voiceprints, face templates, memories, and chats.
+
+### ✨ What's New in `v3.1.29`
+- **Global ARIAL Remote Pairing Popup:** Added a custom dark-glass + cyan approval modal (`electron/services/pair-popup.js`) that pops up anywhere in the PC app with the 6-digit verification code and Approve/Decline buttons.
+- **Bulletproof QR Pairing & Sync:** Fixed `createPairingSession({ force: false })` wiping `pendingRequest` on background `remote:cloud-status` refreshes, added relay reconnect guard on approval, and added a JSON fallback in `RemoteSyncStore` for Electron 34 (`Node v20.19.1`).
+- **ARIAL Remote PWA Upgrade:** Added the 5-step interactive **Welcome** walkthrough (`WelcomeOverlay.tsx`), **Run now** routine trigger (`automations.run`), Hinglish natural-language task parsing, offline/unpaired **To-do List** & **Notes** access, and `character.set` look sync.
+- **Teach My Voice Fix:** Buffered incoming 2048-sample (`0.128s`) microphone chunks in `electron/services/voice-id.js` to `0.5s` windows before ONNX embedding and tuned the RMS threshold (`0.002`) so enrollment reliably hears your voice.
+- **Draggable Floating Pill:** Implemented `DesktopPresence.drag(payload)` and `layoutAck()` in `electron/services/desktop-presence.js` with persistent position saving and screen clamping.
+- **Refined Transparent Logos:** Removed black outer corners from all ARIAL icons and favicons across desktop, website, and Remote PWA.
 
 ---
 

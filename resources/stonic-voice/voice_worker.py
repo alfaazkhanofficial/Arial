@@ -40,7 +40,7 @@ def main() -> int:
                 rate = int(req.get("rate") or voice_id.RATE)
                 samples = voice_id.to_samples(pcm, rate)
                 rms = float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
-                if rms < 0.004 or samples.size < int(voice_id.RATE * 0.25):
+                if rms < 0.002 or samples.size < int(voice_id.RATE * 0.25):
                     tell("result", id=req_id, ok=True, accepted=False, reason="silence_or_short", level=rms)
                     continue
                 vec = model.embed(samples)
