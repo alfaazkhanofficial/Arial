@@ -3,10 +3,14 @@
 const fs = require('fs');
 const path = require('path');
 
-const CHAT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const CHAT_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 function isChatId(id) {
-  return typeof id === 'string' && CHAT_ID_RE.test(id);
+  return typeof id === 'string' && CHAT_ID_RE.test(id) && !id.includes('..');
+}
+
+function safeChatFileKey(id) {
+  return String(id).replace(/[^A-Za-z0-9_-]/g, '_');
 }
 
 function createChatHistory({ getDir, logger = console } = {}) {
@@ -26,13 +30,13 @@ function createChatHistory({ getDir, logger = console } = {}) {
   function chatFile(chatId) {
     if (!isChatId(chatId)) throw new Error('invalid_chat_id');
     const { chatsDir } = ensureDirs();
-    return path.join(chatsDir, `${chatId}.jsonl`);
+    return path.join(chatsDir, `${safeChatFileKey(chatId)}.jsonl`);
   }
 
   function archiveFile(chatId) {
     if (!isChatId(chatId)) throw new Error('invalid_chat_id');
     const { archiveDir } = ensureDirs();
-    return path.join(archiveDir, `${chatId}.jsonl`);
+    return path.join(archiveDir, `${safeChatFileKey(chatId)}.jsonl`);
   }
 
   function normalizeEntry(entry = {}) {

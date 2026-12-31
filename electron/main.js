@@ -563,55 +563,41 @@ app.whenReady().then(async () => {
   });
 });
 
-app.on('before-quit', () => {
+let _didShutdown = false;
+function shutdownAllServices() {
+  if (_didShutdown) return;
+  _didShutdown = true;
   if (appTray) {
     try { appTray.destroy(); } catch (_) {}
     appTray = null;
   }
-  if (voiceBetaManager?.shutdown) {
-    try { voiceBetaManager.shutdown(); } catch (_) {}
+  for (const [svc, method] of [
+    [remoteCoordinator, 'stop'],
+    [remoteServer, 'stop'],
+    [voiceBetaManager, 'shutdown'],
+    [computerManager, 'shutdown'],
+    [awarenessManager, 'stop'],
+    [pushToTalk, 'shutdown'],
+    [desktopPresence, 'shutdown'],
+    [gestureControl, 'shutdown'],
+  ]) {
+    if (svc && typeof svc[method] === 'function') {
+      try { svc[method](); } catch (_) {}
+    }
   }
-  if (computerManager?.shutdown) {
-    try { computerManager.shutdown(); } catch (_) {}
+  if (productionServer) {
+    try { productionServer.close(); } catch (_) {}
+    productionServer = null;
   }
-  if (awarenessManager?.stop) {
-    try { awarenessManager.stop(); } catch (_) {}
-  }
-  if (remoteServer?.stop) {
-    try { remoteServer.stop(); } catch (_) {}
-  }
+}
+
+app.on('before-quit', () => {
+  shutdownAllServices();
 });
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
-    if (appTray) {
-      try { appTray.destroy(); } catch (_) {}
-      appTray = null;
-    }
-    if (voiceBetaManager?.shutdown) {
-      try { voiceBetaManager.shutdown(); } catch (_) {}
-    }
-    if (computerManager?.shutdown) {
-      try { computerManager.shutdown(); } catch (_) {}
-    }
-    if (awarenessManager?.stop) {
-      try { awarenessManager.stop(); } catch (_) {}
-    }
-    if (remoteServer?.stop) {
-      try { remoteServer.stop(); } catch (_) {}
-    }
-    if (pushToTalk?.shutdown) {
-      try { pushToTalk.shutdown(); } catch (_) {}
-    }
-    if (desktopPresence?.shutdown) {
-      try { desktopPresence.shutdown(); } catch (_) {}
-    }
-    if (gestureControl?.shutdown) {
-      try { gestureControl.shutdown(); } catch (_) {}
-    }
-    if (productionServer) {
-      productionServer.close();
-    }
+    shutdownAllServices();
     app.quit();
   }
 });

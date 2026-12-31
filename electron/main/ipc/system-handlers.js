@@ -80,8 +80,8 @@ function registerSystemHandlers(options = {}) {
       const response = await axios.get('https://openrouter.ai/api/v1/models', {
         headers: {
           Authorization: `Bearer ${apiKey}`,
-          'HTTP-Referer': 'https://stonic.ai',
-          'X-Title': 'Stonic AI',
+          'HTTP-Referer': 'https://arialai.vercel.app',
+          'X-Title': 'ARIAL',
         },
       });
 

@@ -332,11 +332,9 @@ function createVisualMemoryService({ userDataDir, openExternalPath, broadcast } 
       fs.writeFileSync(path.join(facesDir, photoFile), resolved.buffer);
     }
     const existingFaces = readJsonArray(facesIndexPath);
-    // Replace existing owner entry when re-enrolling so self stays single primary profile
-    for (const old of existingFaces) {
-      if (old?.photoFile) {
-        try { fs.unlinkSync(path.join(facesDir, old.photoFile)); } catch {}
-      }
+    const sameIdx = existingFaces.findIndex((f) => String(f?.name || '').trim().toLowerCase() === cleanName.toLowerCase());
+    if (sameIdx >= 0 && existingFaces[sameIdx]?.photoFile) {
+      try { fs.unlinkSync(path.join(facesDir, existingFaces[sameIdx].photoFile)); } catch {}
     }
     const record = {
       id,
@@ -345,7 +343,10 @@ function createVisualMemoryService({ userDataDir, openExternalPath, broadcast } 
       photoFile,
       createdAt: new Date().toISOString(),
     };
-    writeJsonArray(facesIndexPath, [record]);
+    const nextFaces = sameIdx >= 0
+      ? existingFaces.map((f, i) => (i === sameIdx ? record : f))
+      : [record, ...existingFaces];
+    writeJsonArray(facesIndexPath, nextFaces);
 
     let albumSaved = false;
     if (memory !== false && resolved.buffer && resolved.buffer.length > 0) {

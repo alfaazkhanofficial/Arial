@@ -11,10 +11,12 @@ import numpy as np
 
 RATE = 16000
 DIM = 256
-FRAME = 512
+FRAME = 400
+FFT_SIZE = 512
 HOP = 160
 MEL_BINS = 80
 MODEL_FILE = Path(__file__).resolve().parent.parent / "models" / "speaker.onnx"
+_EPS = float(np.finfo(np.float32).eps)
 
 SAME = 0.45
 MARGIN = 0.05
@@ -42,49 +44,61 @@ def unit(vec: np.ndarray) -> np.ndarray:
     return arr / norm
 
 
-def _mel_bank(bins: int = MEL_BINS, nfft: int = FRAME, low: float = 20.0, high: float = 8000.0) -> np.ndarray:
+def _mel_bank(bins: int = MEL_BINS, nfft: int = FFT_SIZE, low: float = 20.0, high: float = 8000.0) -> np.ndarray:
     def hz_to_mel(hz: float) -> float:
-        return 2595.0 * float(np.log10(1.0 + hz / 700.0))
+        return 1127.0 * float(np.log(1.0 + hz / 700.0))
 
     def mel_to_hz(mel: float) -> float:
-        return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
+        return 700.0 * (np.exp(mel / 1127.0) - 1.0)
 
-    mels = np.linspace(hz_to_mel(low), hz_to_mel(high), bins + 2)
-    hz = np.array([mel_to_hz(m) for m in mels], dtype=np.float32)
-    fft_bins = np.floor((nfft + 1) * hz / RATE).astype(int)
-    fft_bins = np.clip(fft_bins, 0, nfft // 2)
-    fb = np.zeros((bins, nfft // 2 + 1), dtype=np.float32)
-    for m in range(1, bins + 1):
-        f_left, f_center, f_right = fft_bins[m - 1], fft_bins[m], fft_bins[m + 1]
-        if f_center > f_left:
-            fb[m - 1, f_left:f_center] = (np.arange(f_left, f_center) - f_left) / (f_center - f_left)
-        if f_right > f_center:
-            fb[m - 1, f_center:f_right] = (f_right - np.arange(f_center, f_right)) / (f_right - f_center)
+    low_mel = hz_to_mel(low)
+    high_mel = hz_to_mel(high)
+    fft_bin_width = RATE / nfft
+    num_fft_bins = nfft // 2
+    mel_delta = (high_mel - low_mel) / (bins + 1)
+    freqs = np.arange(num_fft_bins + 1, dtype=np.float32) * fft_bin_width
+    mels = 1127.0 * np.log(1.0 + freqs / 700.0)
+
+    fb = np.zeros((bins, num_fft_bins + 1), dtype=np.float32)
+    for m in range(bins):
+        left_mel = low_mel + m * mel_delta
+        center_mel = low_mel + (m + 1) * mel_delta
+        right_mel = low_mel + (m + 2) * mel_delta
+        up_slope = (mels - left_mel) / (center_mel - left_mel)
+        down_slope = (right_mel - mels) / (right_mel - center_mel)
+        fb[m] = np.maximum(0.0, np.minimum(up_slope, down_slope))
     return fb
 
 
 _MEL_FB = _mel_bank()
-_WINDOW = np.hanning(FRAME).astype(np.float32)
+# Kaldi/WeSpeaker uses the Povey window: hanning^0.85
+_WINDOW = np.power(np.hanning(FRAME).astype(np.float32), 0.85)
 
 
 def _extract_fbank(samples: np.ndarray) -> np.ndarray | None:
     if samples.size < FRAME + HOP:
         return None
-    # Pre-emphasis
-    emphasized = np.empty_like(samples, dtype=np.float32)
-    emphasized[0] = samples[0]
-    emphasized[1:] = samples[1:] - 0.97 * samples[:-1]
+    # Scale normalized [-1, 1] float samples to int16 range expected by Kaldi/WeSpeaker fbank
+    wav = np.asarray(samples, dtype=np.float32)
+    if float(np.max(np.abs(wav))) <= 2.0:
+        wav = wav * 32768.0
 
-    num_frames = 1 + (emphasized.size - FRAME) // HOP
+    num_frames = 1 + (wav.size - FRAME) // HOP
     if num_frames < 4:
         return None
     idx = np.arange(FRAME)[None, :] + np.arange(num_frames)[:, None] * HOP
-    frames = emphasized[idx] * _WINDOW[None, :]
-    spec = np.fft.rfft(frames, n=FRAME, axis=1)
+    frames = wav[idx].copy()
+    # Kaldi: remove DC offset per frame before pre-emphasis
+    frames -= np.mean(frames, axis=1, keepdims=True)
+    # Pre-emphasis per frame
+    frames[:, 1:] = frames[:, 1:] - 0.97 * frames[:, :-1]
+    frames[:, 0] = frames[:, 0] * (1.0 - 0.97)
+    frames *= _WINDOW[None, :]
+    spec = np.fft.rfft(frames, n=FFT_SIZE, axis=1)
     power = (np.abs(spec) ** 2).astype(np.float32)
-    mel = np.maximum(power @ _MEL_FB.T, 1e-10)
+    mel = np.maximum(power @ _MEL_FB.T, _EPS)
     log_mel = np.log(mel)
-    # CMVN across utterance
+    # CMN across utterance
     log_mel = log_mel - np.mean(log_mel, axis=0, keepdims=True)
     return log_mel[None, :, :].astype(np.float32)
 

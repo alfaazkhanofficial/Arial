@@ -88,6 +88,13 @@ class People:
         with self._lock:
             self._pcm.clear()
 
+    def start_turn(self, keep_secs: float = 0.5) -> None:
+        """Trim stale noise/prior-speaker audio while preserving speech onset."""
+        keep_bytes = max(0, int(voice_id.RATE * 2 * keep_secs))
+        with self._lock:
+            if len(self._pcm) > keep_bytes:
+                del self._pcm[: len(self._pcm) - keep_bytes]
+
     def feed_pcm(self, pcm_bytes: bytes, sample_rate: int = voice_id.RATE) -> None:
         if not self.enabled or not pcm_bytes:
             return
@@ -134,6 +141,17 @@ class People:
             )
         if res.stranger:
             logger.info(f"People: unknown speaker (score={res.score:.3f}, policy={self.unknown})")
+            return Speaker(
+                name="Unknown speaker",
+                relation="stranger",
+                is_owner=False,
+                is_stranger=True,
+                can_work=False,
+                can_know=False,
+                score=res.score,
+            )
+        if self.ignores_unknown:
+            logger.info(f"People: unverified speaker in gray zone (score={res.score:.3f}, policy=ignore)")
             return Speaker(
                 name="Unknown speaker",
                 relation="stranger",

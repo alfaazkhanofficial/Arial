@@ -91,32 +91,47 @@ describe('ARIAL Stonic-Parity Services', () => {
     assert.equal(vm.faceStatus().enrolledCount, 0);
   });
 
-  it('voice-id enrolls PCM frames and verifies matching vs non-matching speaker', () => {
+  it('voice-id enrolls PCM frames and verifies matching vs non-matching speaker', async () => {
     const dir = makeTempDir();
     const vid = createVoiceIdService({ userDataDir: dir });
-    assert.equal(vid.support().supported, true);
+    try {
+      assert.equal(vid.support().supported, true);
 
-    const makeTone = (freq) => {
-      const count = 1024;
-      const buf = Buffer.alloc(count * 2);
-      for (let i = 0; i < count; i += 1) {
-        const val = Math.round(Math.sin((2 * Math.PI * freq * i) / 16000) * 12000);
-        buf.writeInt16LE(val, i * 2);
-      }
-      return buf;
-    };
+      const makeTone = (freq, secs = 0.6) => {
+        const count = Math.round(16000 * secs);
+        const buf = Buffer.alloc(count * 2);
+        for (let i = 0; i < count; i += 1) {
+          const val = Math.round(Math.sin((2 * Math.PI * freq * i) / 16000) * 12000);
+          buf.writeInt16LE(val, i * 2);
+        }
+        return buf;
+      };
 
-    vid.begin({ trial: 'enroll', label: 'Owner' });
-    assert.equal(vid.audio({ pcm: makeTone(220), rate: 16000 }).accepted, true);
-    const saved = vid.set({ label: 'Owner', enabled: true });
-    assert.equal(saved.ok, true);
-    assert.equal(saved.status.enrolled, true);
+      vid.begin({ trial: 'enroll', name: 'Alfaaz' });
+      const enrollChunk = await vid.audio({ pcm: makeTone(220), rate: 16000 });
+      assert.equal(enrollChunk.accepted, true);
+      const saved = vid.set({ label: 'Owner', enabled: true, unknown: 'ignore' });
+      assert.equal(saved.ok, true);
+      assert.equal(saved.status.enrolled, true);
+      assert.equal(saved.status.owner?.name, 'Alfaaz');
+      assert.equal(saved.status.people.length, 0);
+      assert.equal(saved.status.unknown, 'ignore');
 
-    vid.begin({ trial: 'verify' });
-    const matchRes = vid.audio({ pcm: makeTone(220), rate: 16000 });
-    assert.equal(matchRes.matched, true);
+      // Settings-only update during an incomplete trial must not wipe unknown or existing embedding
+      vid.begin({ trial: 'enroll', label: 'Owner' });
+      const toggled = vid.set({ on: true });
+      assert.equal(toggled.ok, true);
+      assert.equal(toggled.status.unknown, 'ignore');
+      vid.cancel();
 
-    assert.equal(vid.forget().status.enrolled, false);
+      vid.begin({ trial: 'verify' });
+      const matchRes = await vid.audio({ pcm: makeTone(220), rate: 16000 });
+      assert.equal(matchRes.matched, true);
+
+      assert.equal(vid.forget().status.enrolled, false);
+    } finally {
+      vid.close();
+    }
   });
 
   it('ai-language and launch-at-login persist state cleanly', () => {

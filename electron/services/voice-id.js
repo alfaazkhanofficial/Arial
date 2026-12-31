@@ -184,6 +184,10 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName, onChange }
             }
           }
         });
+        child.stderr.on('data', (chunk) => {
+          const text = String(chunk || '').trim();
+          if (text) console.warn('[VoiceID worker stderr]', text.slice(0, 400));
+        });
         child.on('exit', () => {
           if (_worker === child) _stopWorker();
           if (!settled) { settled = true; clearTimeout(timer); resolve(false); }
@@ -362,18 +366,19 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName, onChange }
 
   function begin({ secs = 4, trial = 'enroll', label = 'Owner', name, relation } = {}) {
     const lesson = crypto.randomUUID();
-    const isOwner = !relation || relation === 'owner';
-    const resolvedName = name
-      ? String(name).trim()
-      : isOwner
+    const trimmedName = name !== undefined && name !== null ? String(name).trim() : '';
+    const isNewPerson = Boolean(relation && String(relation).toLowerCase() !== 'owner');
+    const resolvedName = trimmedName
+      ? trimmedName
+      : !isNewPerson
         ? (resolveProfileOwnerName() || String(label || 'Owner'))
         : String(label || 'Person');
     activeTrial = {
       lesson,
       trial: String(trial || 'enroll'),
       label: resolvedName,
-      relation: String(relation || (name && !/^owner$/i.test(resolvedName) ? 'owner' : 'owner')),
-      isNewPerson: Boolean(relation && relation !== 'owner'),
+      relation: String(relation || (isNewPerson ? 'family' : 'owner')),
+      isNewPerson,
       secs: Math.max(1, Number(secs) || 4),
       vectors: [],
       pcmChunks: [],
@@ -444,6 +449,10 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName, onChange }
       });
       return { ok: true, accepted: false, reason: 'silence_or_short', frames: activeTrial.vectors.length };
     }
+    // Never mix incompatible embedding dimensions (e.g. 256-dim ONNX vs 16-dim fallback), which produces NaN.
+    if (activeTrial.vectors.length > 0 && vec.length !== activeTrial.vectors[0].length) {
+      return { ok: true, accepted: false, reason: 'dimension_mismatch', frames: activeTrial.vectors.length };
+    }
     activeTrial.vectors.push(vec);
     const minFrames = 4;
     const elapsedMs = Date.now() - activeTrial.startedAt;
@@ -452,9 +461,15 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName, onChange }
 
     if (activeTrial.trial === 'verify') {
       const profile = loadProfile();
-      if (!profile) return { ok: true, matched: false, confidence: 0, reason: 'not_enrolled' };
+      if (!profile || !Array.isArray(profile.embedding)) {
+        return { ok: true, matched: false, confidence: 0, reason: 'not_enrolled' };
+      }
+      if (vec.length !== profile.embedding.length) {
+        return { ok: true, accepted: true, matched: false, confidence: 0, reason: 'dimension_mismatch', rate };
+      }
       const score = cosineSimilarity(vec, profile.embedding);
-      return { ok: true, accepted: true, matched: score >= 0.82, confidence: Number(score.toFixed(4)), rate };
+      const threshold = profile.embedding.length === 256 ? 0.45 : 0.82;
+      return { ok: true, accepted: true, matched: score >= threshold, confidence: Number(score.toFixed(4)), rate };
     }
     const isDone = activeTrial.vectors.length >= minFrames && elapsedMs >= 2200;
     let learnedId = null;
@@ -463,7 +478,7 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName, onChange }
         const dims = activeTrial.vectors[0].length;
         const avg = new Array(dims).fill(0);
         for (const v of activeTrial.vectors) {
-          for (let i = 0; i < dims; i += 1) avg[i] += v[i];
+          for (let i = 0; i < dims; i += 1) avg[i] += Number(v[i]) || 0;
         }
         const norm = Math.sqrt(avg.reduce((s, x) => s + x * x, 0));
         const embedding = norm > 0 ? avg.map((x) => x / norm) : avg;
@@ -484,7 +499,12 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName, onChange }
         activeTrial = null;
       } else {
         learnedId = 'owner';
-        set({ label: cleanLabel(activeTrial.label, 'You'), enabled: true });
+        const existingOwner = loadProfile();
+        set({
+          label: cleanLabel(activeTrial.label, 'You'),
+          enabled: true,
+          unknown: existingOwner?.unknown || 'talk',
+        });
       }
     }
     emit('voice-id:teach', {
@@ -501,9 +521,10 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName, onChange }
     return { ok: true, accepted: true, frames: activeTrial ? activeTrial.vectors.length : minFrames, progress, rate };
   }
 
-  function set({ label = 'Owner', enabled, on, unknown } = {}) {
-    if (!activeTrial || !activeTrial.vectors.length) {
-      const existing = loadProfile();
+  function set({ label, enabled, on, unknown } = {}) {
+    const existing = loadProfile();
+    const isSettingsOnlyUpdate = Boolean(existing) && (on !== undefined || unknown !== undefined) && (!activeTrial || activeTrial.trial !== 'enroll' || activeTrial.vectors.length < 4);
+    if (!activeTrial || !activeTrial.vectors.length || isSettingsOnlyUpdate) {
       if (!existing) {
         return { ok: false, error: 'not_enrolled', status: status(), ...status() };
       }
@@ -524,21 +545,26 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName, onChange }
     const nextEnabled = on !== undefined ? Boolean(on) : (enabled !== undefined ? Boolean(enabled) : true);
     const dims = activeTrial.vectors[0].length;
     const avg = new Array(dims).fill(0);
+    let count = 0;
     for (const v of activeTrial.vectors) {
-      for (let i = 0; i < dims; i += 1) avg[i] += v[i];
+      if (!Array.isArray(v) || v.length !== dims) continue;
+      for (let i = 0; i < dims; i += 1) avg[i] += Number(v[i]) || 0;
+      count += 1;
     }
     const norm = Math.sqrt(avg.reduce((s, x) => s + x * x, 0));
     const embedding = norm > 0 ? avg.map((x) => x / norm) : avg;
+    const chosenLabel = (label && !/^owner$/i.test(String(label).trim())) ? label : (activeTrial.label || label);
     saveProfile({
       version: 1,
-      label: cleanLabel(label || activeTrial.label, 'You'),
+      label: cleanLabel(chosenLabel, 'You'),
       enabled: nextEnabled,
-      unknown: unknown || 'talk',
+      unknown: unknown !== undefined ? String(unknown) : (existing?.unknown || 'talk'),
       embedding,
-      frames: activeTrial.vectors.length,
+      frames: count || activeTrial.vectors.length,
       updatedAt: new Date().toISOString(),
     });
     activeTrial = null;
+    _stopWorker();
     const st = status();
     emit('voice-id:changed', st);
     return { ok: true, status: st, ...st };
@@ -594,11 +620,12 @@ function createVoiceIdService({ userDataDir, broadcast, getOwnerName, onChange }
   function cancel({ lesson } = {}) {
     if (!lesson || !activeTrial || activeTrial.lesson === lesson) {
       activeTrial = null;
+      _stopWorker();
     }
     return { ok: true };
   }
 
-  return { status, support, prepare, begin, audio, set, change, forget, cancel, forEngine, extractPcmEmbedding, cosineSimilarity };
+  return { status, support, prepare, begin, audio, set, change, forget, cancel, close: _stopWorker, forEngine, extractPcmEmbedding, cosineSimilarity };
 }
 
 module.exports = { createVoiceIdService, extractPcmEmbedding, cosineSimilarity };

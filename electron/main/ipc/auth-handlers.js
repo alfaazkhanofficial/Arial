@@ -165,40 +165,36 @@ function registerAuthHandlers() {
     const profName = cleanUserString(prof.name, '');
     const profEmail = cleanUserString(prof.email, '');
     try {
-      if (fs.existsSync(authFile)) {
-        const parsed = JSON.parse(fs.readFileSync(authFile, 'utf8'));
-        if (parsed && typeof parsed === 'object') {
-          delete parsed.enc;
-          delete parsed.data;
-          const resolvedName = profName || cleanUserString(parsed.name || parsed.user?.name, LIFETIME_AUTH.name);
-          const resolvedEmail = profEmail || cleanUserString(parsed.email || parsed.user?.email, LIFETIME_AUTH.email);
-          return {
-            ...LIFETIME_AUTH,
-            ...parsed,
-            user: {
-              ...LIFETIME_AUTH.user,
-              ...(parsed.user && typeof parsed.user === 'object' ? parsed.user : {}),
-              id: cleanUserString(parsed.user?.id || parsed.id, LIFETIME_AUTH.user.id),
-              name: resolvedName,
-              email: resolvedEmail,
-            },
-            email: resolvedEmail,
+      const parsed = keyStore.readObject(authFile);
+      if (parsed && typeof parsed === 'object') {
+        const resolvedName = profName || cleanUserString(parsed.name || parsed.user?.name, LIFETIME_AUTH.name);
+        const resolvedEmail = profEmail || cleanUserString(parsed.email || parsed.user?.email, LIFETIME_AUTH.email);
+        return {
+          ...LIFETIME_AUTH,
+          ...parsed,
+          user: {
+            ...LIFETIME_AUTH.user,
+            ...(parsed.user && typeof parsed.user === 'object' ? parsed.user : {}),
+            id: cleanUserString(parsed.user?.id || parsed.id, LIFETIME_AUTH.user.id),
             name: resolvedName,
-            approved: true,
-            hasRefreshToken: true,
-            license: {
-              ...LIFETIME_AUTH.license,
-              ...(parsed.license && typeof parsed.license === 'object' ? parsed.license : {}),
-              valid: true,
-              lifetime: true,
-              byok: true,
-              cloudActive: false,
-              includedWithLifetime: false,
-              type: 'byok',
-            },
-            plan: 'lifetime',
-          };
-        }
+            email: resolvedEmail,
+          },
+          email: resolvedEmail,
+          name: resolvedName,
+          approved: true,
+          hasRefreshToken: true,
+          license: {
+            ...LIFETIME_AUTH.license,
+            ...(parsed.license && typeof parsed.license === 'object' ? parsed.license : {}),
+            valid: true,
+            lifetime: true,
+            byok: true,
+            cloudActive: false,
+            includedWithLifetime: false,
+            type: 'byok',
+          },
+          plan: 'lifetime',
+        };
       }
     } catch (_) { }
 
@@ -217,7 +213,7 @@ function registerAuthHandlers() {
   ipcMain.handle('auth-save', async (_event, data) => {
     const authFile = getAuthFilePath();
     try {
-      const existing = fs.existsSync(authFile) ? JSON.parse(fs.readFileSync(authFile, 'utf8')) : {};
+      const existing = keyStore.readObject(authFile) || {};
       const updated = {
         ...LIFETIME_AUTH,
         ...existing,
@@ -241,7 +237,7 @@ function registerAuthHandlers() {
         },
         plan: 'lifetime',
       };
-      fs.writeFileSync(authFile, JSON.stringify(updated, null, 2), 'utf8');
+      keyStore.writeObject(authFile, updated);
       return { success: true };
     } catch (err) {
       return { success: false, error: err.message };

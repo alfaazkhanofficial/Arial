@@ -258,6 +258,8 @@ class ClaudeAgentLLMService(LLMService):
         elif isinstance(frame, UserStartedSpeakingFrame):
             self._user_turn = True
             self._turn_over.clear()
+            if self._people is not None:
+                self._people.start_turn(0.5)
             if self._floor is not None:
                 self._floor.user_speaking(True)
             self._brain.user_speaking(True)
@@ -360,11 +362,13 @@ class ClaudeAgentLLMService(LLMService):
         note = ""
         speaker_note = ""
         speaker = self._people.settle() if (self._people is not None and not is_opening_cue(text)) else None
-        if speaker is not None and speaker.is_stranger and self._people is not None and self._people.ignores_unknown:
-            logger.info("VoiceID: stranger speech ignored (unknown=ignore)")
-            self._owed = None
-            await self._channel.send({"type": "stonic-floor", "state": "quiet", "why": "stranger"})
-            return True
+        if self._people is not None and self._people.ignores_unknown and not is_opening_cue(text):
+            if speaker is None or speaker.is_stranger:
+                reason = "stranger" if (speaker is not None and speaker.is_stranger) else "unverified"
+                logger.info(f"VoiceID: {reason} speech ignored (unknown=ignore)")
+                self._owed = None
+                await self._channel.send({"type": "stonic-floor", "state": "quiet", "why": reason})
+                return True
         if speaker is not None and not speaker.is_owner:
             speaker_note = f"[Speaker: {speaker.name} ({speaker.relation}) — can_work={speaker.can_work}, can_know={speaker.can_know}]"
         # Jumla kaam ke beech aaya: dimagh ise "kisi aur se" samjhe to kaam jari rehta hai.
