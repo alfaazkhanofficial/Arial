@@ -438,10 +438,62 @@ app.whenReady().then(async () => {
       setRemoteServer(remoteServer);
       if (voiceBetaManager) {
         voiceBetaManager.onStateEvent = (payload) => remoteServer?.syncDesktopAgentState?.(payload?.state, payload || {});
-        voiceBetaManager.onWorkEvent = (ev) => remoteServer?.syncDesktopWorkEvent?.(ev);
+        voiceBetaManager.onWorkEvent = (ev) => {
+          remoteServer?.syncDesktopWorkEvent?.(ev);
+          if (!ev || typeof ev !== 'object') return;
+          const runKey = ev.runId || ev.taskId || ev.id || `${Date.now()}`;
+          if (ev.kind === 'done') {
+            if (ev.status === 'completed') {
+              remoteCoordinator?.notifications?.enqueueEvent({
+                eventId: `work:${runKey}:done`,
+                eventType: 'task_finished',
+                title: ev.goal ? `Finished: ${String(ev.goal).slice(0, 72)}` : 'ARIAL finished your task',
+                body: String(ev.report || ev.summary || 'Task completed on your PC.').slice(0, 240),
+                route: '/?page=tasks',
+                tag: `work:${runKey}`,
+              });
+            } else if (ev.status === 'failed') {
+              remoteCoordinator?.notifications?.enqueueEvent({
+                eventId: `work:${runKey}:failed`,
+                eventType: 'task_failed',
+                title: ev.goal ? `Failed: ${String(ev.goal).slice(0, 72)}` : 'ARIAL task failed',
+                body: String(ev.error || ev.report || 'A background task failed on your PC.').slice(0, 240),
+                route: '/?page=tasks',
+                tag: `work:${runKey}`,
+                urgent: true,
+              });
+            }
+          } else if (ev.kind === 'approval_needed' || ev.kind === 'confirm') {
+            remoteCoordinator?.notifications?.enqueueEvent({
+              eventId: `work-approval:${runKey}`,
+              eventType: 'approval_needed',
+              title: 'Approval needed on PC',
+              body: String(ev.prompt || ev.target || ev.action || 'ARIAL needs your confirmation.').slice(0, 240),
+              route: '/?page=home',
+              tag: `work-approval:${runKey}`,
+              urgent: true,
+            });
+          }
+        };
       }
       if (computerManager) {
-        computerManager.onEvent = (ev) => remoteServer?.syncDesktopComputerEvent?.(ev);
+        computerManager.onEvent = (ev) => {
+          remoteServer?.syncDesktopComputerEvent?.(ev);
+          if (!ev || typeof ev !== 'object') return;
+          if (ev.event === 'task_done') {
+            const runKey = ev.taskId || ev.runId || ev.id || `${Date.now()}`;
+            const failed = ev.ok === false || Boolean(ev.error);
+            remoteCoordinator?.notifications?.enqueueEvent({
+              eventId: `cua:${runKey}:${failed ? 'failed' : 'done'}`,
+              eventType: failed ? 'task_failed' : 'task_finished',
+              title: failed ? 'Computer task failed' : 'Computer task finished',
+              body: String(ev.error || ev.summary || ev.report || ev.goal || 'Desktop automation update.').slice(0, 240),
+              route: '/?page=tasks',
+              tag: `cua:${runKey}`,
+              urgent: failed,
+            });
+          }
+        };
       }
       console.log(`[ARIAL] Remote companion server active at ${remoteServer.getPairingInfo().baseUrl}`);
     } catch (remoteErr) {
@@ -513,6 +565,26 @@ app.whenReady().then(async () => {
           syncPairingPopupCard(mainWindow, pendingPair);
         }
       };
+      remoteCoordinator.onNotificationStateChanged = (st) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('remote:notifications-state', st);
+        }
+      };
+      try {
+        const { powerMonitor } = require('electron');
+        powerMonitor.on('on-battery', () => {
+          const activeWork = Boolean(voiceBetaManager?._activeWork || computerManager?._running || computerManager?.isBusy?.());
+          if (!activeWork) return;
+          remoteCoordinator?.notifications?.enqueueEvent({
+            eventId: `pc-battery:${Math.floor(Date.now() / 300000)}`,
+            eventType: 'pc_alert',
+            title: 'PC switched to battery power',
+            body: 'Your laptop is now on battery while ARIAL has work running.',
+            route: '/?page=notifications',
+            tag: 'pc-battery',
+          });
+        });
+      } catch {}
       remoteCoordinator.relay.on('status', pushCloudStatus);
       remoteCoordinator.relay.on('pair-request', pushCloudStatus);
       remoteCoordinator.start();

@@ -1,4 +1,60 @@
-export type Page = 'home' | 'chat' | 'tasks' | 'notes' | 'note-editor' | 'routines';
+export type Page = 'home' | 'chat' | 'tasks' | 'notes' | 'note-editor' | 'routines' | 'notifications';
+
+export type NotificationEventType =
+  | 'task_finished'
+  | 'task_failed'
+  | 'approval_needed'
+  | 'reminder'
+  | 'pc_alert';
+
+export interface QuietHoursConfig {
+  enabled: boolean;
+  start: string;
+  end: string;
+  tzOffsetMin: number;
+  urgentOverride: boolean;
+}
+
+export interface PushPreferences {
+  enabled: boolean;
+  previews: boolean;
+  types: Record<NotificationEventType, boolean>;
+  quietHours: QuietHoursConfig;
+}
+
+export interface PushPreferencesPatch {
+  enabled?: boolean;
+  previews?: boolean;
+  types?: Partial<Record<NotificationEventType, boolean>>;
+  quietHours?: Partial<QuietHoursConfig>;
+}
+
+export interface PushNotificationItem {
+  eventId: string;
+  type: NotificationEventType;
+  title: string;
+  body: string;
+  route: string;
+  tag: string;
+  urgent: boolean;
+  metadata?: Record<string, unknown>;
+  deliveredCount?: number;
+  readAt: number | null;
+  createdAt: number;
+}
+
+export interface ScheduledReminderItem {
+  id: string;
+  title: string;
+  body: string;
+  dueAt: number;
+  schedule: 'once' | 'daily' | 'weekly';
+  runTime: string;
+  weekday: number;
+  tzOffsetMin: number;
+  status: 'active' | 'paused' | 'fired' | 'deleted';
+  lastFiredAt?: number | null;
+}
 export type AudioRoute = 'Speaker' | 'Bluetooth earbuds' | 'Phone';
 export type LinkStatus = 'idle' | 'connecting' | 'ready' | 'offline';
 

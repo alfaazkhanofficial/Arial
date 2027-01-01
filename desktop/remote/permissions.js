@@ -104,6 +104,9 @@ class RemotePermissionGate {
           resolve({ approved: Boolean(approved), reason: reason || (approved ? 'approved' : 'denied') });
         },
       });
+      try {
+        this.onConfirmCreated?.({ confirmId, deviceId, action, target, risk, expiresAt });
+      } catch {}
     });
   }
   resolveConfirmation(confirmId, approved, { spokenOnly = false } = {}) {

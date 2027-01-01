@@ -12,6 +12,12 @@ import {
 } from './lib/crypto';
 import { MAX_FILE_BYTES, prepareCameraPhoto, sendFileInChunks, sha256Hex } from './lib/webrtc';
 import {
+  disablePushNotifications,
+  fetchNotifications,
+  markNotificationsRead,
+  parseNotificationRoute,
+} from './lib/push';
+import {
   AudioRoute,
   BeforeInstallPromptEvent,
   CharacterItem,
@@ -21,6 +27,7 @@ import {
   NoteItem,
   Page,
   PendingAttachment,
+  PushNotificationItem,
   RoutineItem,
   UndoState,
 } from './types';
@@ -31,6 +38,7 @@ import { ChatPage } from './components/ChatPage';
 import { TasksPage } from './components/TasksPage';
 import { NoteEditorPage, NotesPage } from './components/NotesPages';
 import { AutomationsPage } from './components/AutomationsPage';
+import { NotificationsPage } from './components/NotificationsPage';
 import { WelcomeOverlay } from './components/WelcomeOverlay';
 import {
   ConfirmActionModal,
@@ -40,6 +48,7 @@ import {
   Sidebar,
   UndoToast,
 } from './components/Sheets';
+import { BellIcon } from './components/NotificationIcons';
 import {
   CheckCircle2Icon,
   CheckIcon,
@@ -108,7 +117,10 @@ export default function App() {
   const [isInstalled, setIsInstalled] = useState(false);
 
   // Navigation & Sheets
-  const [page, setPage] = useState<Page>('home');
+  const [page, setPage] = useState<Page>(() => {
+    if (typeof window === 'undefined') return 'home';
+    return parseNotificationRoute(window.location.search, 'home').page;
+  });
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -155,6 +167,11 @@ export default function App() {
   const [notifStatus, setNotifStatus] = useState<string>(() =>
     typeof Notification !== 'undefined' ? Notification.permission : 'default'
   );
+  const [notifications, setNotifications] = useState<PushNotificationItem[]>([]);
+  const [unreadNotifs, setUnreadNotifs] = useState(0);
+  const [notifsLoading, setNotifsLoading] = useState(false);
+  const [notifsError, setNotifsError] = useState<string | null>(null);
+  const [isOffline, setIsOffline] = useState(() => (typeof navigator !== 'undefined' ? !navigator.onLine : false));
 
   const wsRef = useRef<WebSocket | null>(null);
   const ctrlRef = useRef<RTCDataChannel | null>(null);
@@ -202,6 +219,66 @@ export default function App() {
   const relayBase = (pairedPc?.relayUrl || DEFAULT_RELAY).replace(/\/$/, '');
   const hologramSrc = `${relayBase}/hologram/${look}.mp4`;
 
+  const loadNotifications = useCallback(async (record: PairedPcRecord | null) => {
+    if (!record) return;
+    setNotifsLoading(true);
+    setNotifsError(null);
+    try {
+      const res = await fetchNotifications(record, 60);
+      const list = Array.isArray(res.items) ? res.items : [];
+      setNotifications(list);
+      setUnreadNotifs(Number(res.unreadCount || list.filter((x) => !x.readAt).length));
+      idbSet('notifications_cache', list).catch(() => {});
+    } catch (err) {
+      setNotifsError(err instanceof Error ? err.message : 'Unable to load notifications.');
+    } finally {
+      setNotifsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onOnline = () => setIsOffline(false);
+    const onOffline = () => setIsOffline(true);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+    const onSwMessage = (ev: MessageEvent) => {
+      const data = ev.data;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'arial-notification-open') {
+        const parsed = parseNotificationRoute(data.route, 'notifications');
+        setSidebarOpen(false);
+        setSettingsOpen(false);
+        setPage(parsed.page);
+        if (data.eventId && pairedPc) {
+          markNotificationsRead(pairedPc, [String(data.eventId)]).catch(() => {});
+          setNotifications((prev) =>
+            prev.map((n) => (n.eventId === data.eventId && !n.readAt ? { ...n, readAt: Date.now() } : n))
+          );
+          setUnreadNotifs((c) => Math.max(0, c - 1));
+        }
+        if (pairedPc) loadNotifications(pairedPc);
+      } else if (data.type === 'arial-notification-push') {
+        if (pairedPc) loadNotifications(pairedPc);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
+  }, [pairedPc, loadNotifications]);
+
+  useEffect(() => {
+    if (pairedPc && page === 'notifications') {
+      loadNotifications(pairedPc);
+    }
+  }, [pairedPc, page, loadNotifications]);
+
   // Install prompt listener
   useEffect(() => {
     const onPrompt = (e: Event) => {
@@ -223,16 +300,22 @@ export default function App() {
   // Load IDB cache & connect
   useEffect(() => {
     (async () => {
-      const [saved, cachedItems, cachedMsgs, cachedRoutines, cachedChar] = await Promise.all([
+      const [saved, cachedItems, cachedMsgs, cachedRoutines, cachedChar, cachedNotifs] = await Promise.all([
         idbGet<PairedPcRecord>('paired_pc'),
         idbGet<NoteItem[]>('notes_cache'),
         idbGet<ChatMessage[]>('last_chat'),
         idbGet<RoutineItem[]>('routines_cache'),
         idbGet<{ activeCharId?: string; look?: 'waves' | 'bob' | 'silk'; characters?: CharacterItem[] }>('char_cache'),
+        idbGet<PushNotificationItem[]>('notifications_cache'),
       ]);
       if (cachedItems) setItems(cachedItems);
       if (cachedMsgs) setMessages(cachedMsgs);
       if (cachedRoutines) setRoutines(cachedRoutines);
+      if (cachedNotifs) {
+        setNotifications(cachedNotifs);
+        setUnreadNotifs(cachedNotifs.filter((x) => !x.readAt).length);
+      }
+      if (saved) loadNotifications(saved);
       if (cachedChar?.characters) setCharacters(cachedChar.characters);
       if (cachedChar?.activeCharId) setActiveCharId(cachedChar.activeCharId);
       if (cachedChar?.look === 'waves' || cachedChar?.look === 'bob' || cachedChar?.look === 'silk') setLook(cachedChar.look);
@@ -287,6 +370,7 @@ export default function App() {
           setPendingPair(null);
           setSasCode('');
           connectRelay(pcRecord);
+          loadNotifications(pcRecord);
         } else {
           setPendingPair(null);
           setSasCode('');
@@ -560,13 +644,25 @@ export default function App() {
       } else if (msg.type === 'relay.ctrl' && msg.raw) {
         handleIncomingCtrl(JSON.parse(String(msg.raw)));
       } else if (msg.type === 'device.revoked') {
+        await disablePushNotifications(null).catch(() => {});
         disconnectRelay();
         const curPc = await idbGet<PairedPcRecord>('paired_pc');
         if (curPc && curPc.pcId === pc.pcId) {
           await idbClearAll();
         }
+        setNotifications([]);
+        setUnreadNotifs(0);
         resetUiState();
         setStatusError('This phone was removed from your PC');
+      } else if (msg.type === 'notify.received' && msg.notification) {
+        const incoming = msg.notification as PushNotificationItem;
+        setNotifications((prev) => {
+          if (prev.some((x) => x.eventId === incoming.eventId)) return prev;
+          const next = [incoming, ...prev].slice(0, 100);
+          idbSet('notifications_cache', next).catch(() => {});
+          setUnreadNotifs(next.filter((x) => !x.readAt).length);
+          return next;
+        });
       } else if (msg.type === 'signal.answer' && pcRef.current) {
         await pcRef.current.setRemoteDescription({ type: 'answer', sdp: msg.sdp }).catch(() => {});
       } else if (msg.type === 'signal.ice' && pcRef.current && msg.candidate) {
@@ -1118,6 +1214,19 @@ export default function App() {
             )}
             <button
               type="button"
+              onClick={() => setPage('notifications')}
+              aria-label="Notifications"
+              className="relative flex h-11 w-11 items-center justify-center rounded-full text-white/75 transition-colors active:bg-white/[0.08]"
+            >
+              <BellIcon className="h-5 w-5" />
+              {unreadNotifs > 0 && (
+                <span className="np-badge-count absolute -right-0.5 top-1">
+                  {unreadNotifs > 9 ? '9+' : unreadNotifs}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 setSettingsSection('all');
                 setSettingsOpen(true);
@@ -1456,10 +1565,45 @@ export default function App() {
       {page === 'routines' && (
         <AutomationsPage
           routines={routines}
+          pairedPc={pairedPc}
           onBack={() => setPage('home')}
           onSaveRoutine={saveRoutine}
           onDeleteRoutine={deleteRoutine}
           onRunRoutine={(r) => sendCtrl('automations.run', { id: r.id })}
+        />
+      )}
+
+      {page === 'notifications' && (
+        <NotificationsPage
+          items={notifications}
+          unreadCount={unreadNotifs}
+          loading={notifsLoading}
+          error={notifsError}
+          offline={isOffline}
+          paired={Boolean(pairedPc)}
+          onBack={() => setPage('home')}
+          onRefresh={() => loadNotifications(pairedPc)}
+          onMarkAllRead={async () => {
+            if (!pairedPc) return;
+            setNotifications((prev) => prev.map((x) => (x.readAt ? x : { ...x, readAt: Date.now() })));
+            setUnreadNotifs(0);
+            await markNotificationsRead(pairedPc).catch(() => {});
+          }}
+          onOpenNotification={async (item) => {
+            if (pairedPc && !item.readAt) {
+              setNotifications((prev) =>
+                prev.map((x) => (x.eventId === item.eventId ? { ...x, readAt: Date.now() } : x))
+              );
+              setUnreadNotifs((c) => Math.max(0, c - 1));
+              markNotificationsRead(pairedPc, [item.eventId]).catch(() => {});
+            }
+            const parsed = parseNotificationRoute(item.route, 'home');
+            setPage(parsed.page);
+          }}
+          onOpenSettings={() => {
+            setSettingsSection('all');
+            setSettingsOpen(true);
+          }}
         />
       )}
 
@@ -1509,6 +1653,7 @@ export default function App() {
         page={page}
         pcName={cleanPcName}
         pcOnline={pcOnline}
+        unreadNotifications={unreadNotifs}
         installPrompt={installPrompt}
         isInstalled={isInstalled}
         onClose={() => setSidebarOpen(false)}
@@ -1543,6 +1688,7 @@ export default function App() {
         pcName={cleanPcName}
         pcOnline={pcOnline}
         paired={Boolean(pairedPc)}
+        pairedPc={pairedPc}
         characters={characters}
         activeCharId={activeCharId}
         look={look}
@@ -1566,10 +1712,20 @@ export default function App() {
         onRequestNotifications={async () => {
           if (typeof Notification !== 'undefined') setNotifStatus(await Notification.requestPermission());
         }}
+        onOpenNotifications={() => {
+          setSettingsOpen(false);
+          setPage('notifications');
+        }}
+        onSubscriptionChanged={() => {
+          if (pairedPc) loadNotifications(pairedPc);
+        }}
         onReplayWelcome={() => setWelcomeOpen(true)}
         onUnpair={async () => {
+          await disablePushNotifications(pairedPc).catch(() => {});
           disconnectRelay();
           await idbClearAll();
+          setNotifications([]);
+          setUnreadNotifs(0);
           resetUiState();
         }}
         onClose={() => setSettingsOpen(false)}

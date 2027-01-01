@@ -91,6 +91,10 @@ class RelayClient extends EventEmitter {
       this.emit('signal', msg);
       return;
     }
+    if (msg.type === 'notify.ack') {
+      this.emit('notify-ack', msg);
+      return;
+    }
     if (msg.type === 'signal.ice' || msg.type === 'presence' || msg.type === 'pair.request' || msg.type === 'relay.ctrl' || msg.type === 'relay.file_chunk') {
       this.emit(msg.type === 'pair.request' ? 'pair-request' : 'signal', msg);
     }

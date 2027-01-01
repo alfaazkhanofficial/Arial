@@ -1,5 +1,8 @@
 import React, { useEffect } from 'react';
 import { BeforeInstallPromptEvent, CharacterItem, ConfirmRequest, Page, UndoState } from '../types';
+import type { PairedPcRecord } from '../lib/crypto';
+import { PushSettingsSection } from './PushSettingsSection';
+import { BellIcon } from './NotificationIcons';
 import {
   BrainIcon,
   CheckIcon,
@@ -22,6 +25,7 @@ interface SidebarProps {
   page: Page;
   pcName: string;
   pcOnline: boolean;
+  unreadNotifications?: number;
   installPrompt: BeforeInstallPromptEvent | null;
   isInstalled: boolean;
   onClose: () => void;
@@ -36,6 +40,7 @@ const NAV_ITEMS: Array<{ id: Page; label: string; Icon: React.FC<{ size?: number
   { id: 'tasks', label: 'To-do List', Icon: ListTodoIcon },
   { id: 'notes', label: 'Notes', Icon: FileTextIcon },
   { id: 'routines', label: 'Routines', Icon: ZapIcon },
+  { id: 'notifications', label: 'Notifications', Icon: ({ size = 17, className = '' }) => <BellIcon size={size} className={className} /> },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -43,6 +48,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   page,
   pcName,
   pcOnline,
+  unreadNotifications = 0,
   installPrompt,
   isInstalled,
   onClose,
@@ -113,7 +119,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       />
                     )}
                     <Icon size={17} className={active ? 'text-j-cyan' : 'text-white/45'} />
-                    {label}
+                    <span className="flex-1 truncate">{label}</span>
+                    {id === 'notifications' && unreadNotifications > 0 && (
+                      <span className="np-badge-count">{unreadNotifications > 99 ? '99+' : unreadNotifications}</span>
+                    )}
                   </button>
                 </li>
               );
@@ -272,6 +281,7 @@ interface SettingsDialogProps {
   pcName: string;
   pcOnline: boolean;
   paired: boolean;
+  pairedPc: PairedPcRecord | null;
   characters: CharacterItem[];
   activeCharId: string;
   look: 'waves' | 'bob' | 'silk';
@@ -281,6 +291,8 @@ interface SettingsDialogProps {
   onSetLook: (look: 'waves' | 'bob' | 'silk') => void;
   onToggleAvatar: () => void;
   onRequestNotifications: () => void;
+  onOpenNotifications?: () => void;
+  onSubscriptionChanged?: () => void;
   onReplayWelcome?: () => void;
   onUnpair: () => void;
   onClose: () => void;
@@ -292,15 +304,18 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   pcName,
   pcOnline,
   paired,
+  pairedPc,
   characters,
   activeCharId,
   look,
   avatarOn,
-  notifStatus,
+  notifStatus: _notifStatus,
   onSelectChar,
   onSetLook,
   onToggleAvatar,
-  onRequestNotifications,
+  onRequestNotifications: _onRequestNotifications,
+  onOpenNotifications,
+  onSubscriptionChanged,
   onReplayWelcome,
   onUnpair,
   onClose,
@@ -421,14 +436,24 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           {section === 'all' && (
             <section className="space-y-3 border-t border-white/10 pt-5">
               <h3 className="text-[13px] font-semibold text-white">Phone & Notifications</h3>
-              <button
-                type="button"
-                onClick={onRequestNotifications}
-                className="flex h-11 w-full items-center justify-between rounded-xl border border-white/10 bg-white/[0.04] px-4 text-[13.5px] font-medium text-white/85"
-              >
-                <span>Push alerts</span>
-                <span className="font-mono text-[11px] uppercase tracking-wider text-j-cyan">{notifStatus}</span>
-              </button>
+              <PushSettingsSection
+                pairedPc={pairedPc}
+                open={open}
+                onSubscriptionChanged={onSubscriptionChanged}
+              />
+              {onOpenNotifications && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenNotifications();
+                  }}
+                  className="flex h-11 w-full items-center justify-between rounded-xl border border-white/10 bg-white/[0.04] px-4 text-[13.5px] font-medium text-white/85"
+                >
+                  <span>Notification history</span>
+                  <span className="font-mono text-[11px] uppercase tracking-wider text-j-cyan">Open</span>
+                </button>
+              )}
               {onReplayWelcome && (
                 <button
                   type="button"

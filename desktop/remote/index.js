@@ -14,6 +14,7 @@ const { RemoteSyncStore } = require('./sync-store');
 const { FreeRelayServer } = require('../../services/free-relay/server');
 const { FreeTunnelManager } = require('./free-tunnel');
 const { RemoteRoutinesStore } = require('./routines-store');
+const { DesktopNotificationManager } = require('./notifications');
 
 const DEFAULT_FIXED_RELAY_URL = 'https://arial-remote.alfaazkhan3617.workers.dev';
 
@@ -54,6 +55,27 @@ class ArialRemoteCoordinator {
     this.inbox = new RemoteFileInbox();
     this.sync = new RemoteSyncStore({ dbPath: path.join(userDataDir, 'remote_sync.db') });
     this.voice = new RemoteVoiceSessionCoordinator({ isPcVoiceBusy, pausePcVoice, restorePcVoice });
+    this.notifications = new DesktopNotificationManager({
+      userDataDir,
+      relay: this.relay,
+      pairing: this.pairing,
+      onStateChange: (st) => {
+        try { this.onNotificationStateChanged?.(st); } catch {}
+      },
+    });
+    this.onNotificationStateChanged = null;
+    this.permissions.onConfirmCreated = ({ confirmId, deviceId, action, target, risk }) => {
+      this.notifications.enqueueEvent({
+        eventId: `approval:${confirmId}`,
+        eventType: 'approval_needed',
+        title: `Approval needed: ${String(action || 'Action').slice(0, 80)}`,
+        body: `${String(target || 'Review and confirm in ARIAL Remote').slice(0, 200)}${risk ? ` (${risk})` : ''}`,
+        route: `/?page=home&approval=${encodeURIComponent(confirmId)}`,
+        tag: `approval:${confirmId}`,
+        urgent: true,
+        targetDeviceId: deviceId || undefined,
+      });
+    };
     this.rtcReadyDevices = new Set();
     this.runBrain = runBrain;
     this.synthesizeVoice = synthesizeVoice;
@@ -70,10 +92,30 @@ class ArialRemoteCoordinator {
     this.routines = new RemoteRoutinesStore({
       filePath: path.join(userDataDir, 'remote_routines.json'),
       onRunRoutine: async (r) => {
-        const text = await runBrain({ text: `[Routine: ${r.name}]\n${r.prompt}`, attachments: [] }).catch(() => '');
-        if (!text) return;
-        for (const dev of this.pairing.listDevices()) {
-          this.sendToDevice(dev.deviceId, 'automations.triggered', { id: r.id, name: r.name, text });
+        try {
+          const text = await runBrain({ text: `[Routine: ${r.name}]\n${r.prompt}`, attachments: [] });
+          if (!text) return;
+          for (const dev of this.pairing.listDevices()) {
+            this.sendToDevice(dev.deviceId, 'automations.triggered', { id: r.id, name: r.name, text });
+          }
+          this.notifications.enqueueEvent({
+            eventId: `routine:${r.id}:${Date.now()}`,
+            eventType: 'reminder',
+            title: `Routine: ${r.name}`,
+            body: String(text).slice(0, 260),
+            route: '/?page=routines',
+            tag: `routine-${r.id}`,
+          });
+        } catch (err) {
+          this.notifications.enqueueEvent({
+            eventId: `routine-err:${r.id}:${Date.now()}`,
+            eventType: 'task_failed',
+            title: `Routine failed: ${r.name}`,
+            body: String(err?.message || 'Routine execution failed').slice(0, 240),
+            route: '/?page=routines',
+            tag: `routine-${r.id}`,
+            urgent: true,
+          });
         }
       },
     });
@@ -166,6 +208,7 @@ class ArialRemoteCoordinator {
 
   stop() {
     this.routines.stop();
+    this.notifications.stop();
     this.relay.stop();
     try { this.freeTunnel?.stop(); } catch {}
     this.freeTunnel = null;

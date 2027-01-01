@@ -245,6 +245,31 @@ function registerRemoteHandlers({ getRemoteServer, getRemoteCoordinator } = {}) 
     try { coord.onSyncChanged?.(res); } catch {}
     return res;
   });
+
+  safeHandle('remote:notifications-get-state', async () => {
+    const coord = getRemoteCoordinator?.();
+    if (!coord?.notifications) return { ok: false, error: 'Notifications unavailable.' };
+    return { ok: true, state: coord.notifications.getUiState() };
+  });
+
+  safeHandle('remote:notifications-set-prefs', async (_event, patch = {}) => {
+    const coord = getRemoteCoordinator?.();
+    if (!coord?.notifications) return { ok: false, error: 'Notifications unavailable.' };
+    return { ok: true, state: coord.notifications.setPreferences(patch || {}) };
+  });
+
+  safeHandle('remote:notifications-send-test', async () => {
+    const coord = getRemoteCoordinator?.();
+    if (!coord?.notifications) return { ok: false, error: 'Notifications unavailable.' };
+    return coord.notifications.sendTestNotification();
+  });
+
+  safeHandle('remote:notifications-flush', async () => {
+    const coord = getRemoteCoordinator?.();
+    if (!coord?.notifications) return { ok: false, error: 'Notifications unavailable.' };
+    const flushed = coord.notifications.flush();
+    return { ok: true, flushed, state: coord.notifications.getUiState() };
+  });
 }
 
 module.exports = { registerRemoteHandlers, buildRemoteUiStatus };

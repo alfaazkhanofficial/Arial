@@ -63,3 +63,108 @@
 .disabled\:opacity-35:disabled { opacity: 0.35; }
 .-mt-2 { margin-top: -0.5rem; }
 .h-\[48px\] { height: 48px; }
+
+
+/* --------------------------------------------------------------------------
+ * Closed-App Push Notifications & Worker Reminders UI
+ * Strictly reuses existing :root palette (--j-cyan, --j-green, --j-amber)
+ * and existing dark glass surface opacity conventions.
+ * -------------------------------------------------------------------------- */
+.np-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 9999px;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-family: var(--font-mono, monospace);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  border: 1px solid rgb(255 255 255 / 0.14);
+  background: rgb(255 255 255 / 0.05);
+  color: rgb(255 255 255 / 0.72);
+}
+
+.np-pill-ok {
+  border-color: rgb(var(--j-green-rgb) / 0.35);
+  background: rgb(var(--j-green-rgb) / 0.12);
+  color: var(--j-green);
+}
+
+.np-pill-cyan {
+  border-color: rgb(var(--j-cyan-rgb) / 0.35);
+  background: rgb(var(--j-cyan-rgb) / 0.12);
+  color: var(--j-cyan);
+}
+
+.np-pill-warn {
+  border-color: rgb(255 199 0 / 0.35);
+  background: rgb(255 199 0 / 0.12);
+  color: var(--j-amber);
+}
+
+.np-pill-err {
+  border-color: rgb(248 113 113 / 0.35);
+  background: rgb(248 113 113 / 0.12);
+  color: rgb(252 165 165);
+}
+
+.np-switch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 58px;
+  padding: 6px 12px;
+  border-radius: 9999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid rgb(255 255 255 / 0.14);
+  background: rgb(255 255 255 / 0.05);
+  color: rgb(255 255 255 / 0.7);
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.np-switch-on {
+  border-color: rgb(var(--j-cyan-rgb) / 0.45);
+  background: rgb(var(--j-cyan-rgb) / 0.18);
+  color: var(--j-cyan);
+}
+
+.np-field {
+  width: 100%;
+  border-radius: 12px;
+  border: 1px solid rgb(255 255 255 / 0.12);
+  background: rgb(255 255 255 / 0.045);
+  color: rgb(255 255 255 / 0.92);
+  padding: 8px 11px;
+  font-size: 13px;
+  outline: none;
+}
+
+.np-field:focus {
+  border-color: rgb(var(--j-cyan-rgb) / 0.55);
+}
+
+.np-badge-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: var(--j-cyan);
+  color: rgb(6 20 26);
+}
+
+.np-item-unread {
+  border-color: rgb(var(--j-cyan-rgb) / 0.32);
+  background: rgb(var(--j-cyan-rgb) / 0.06);
+}
+
+.np-item-urgent {
+  border-color: rgb(255 199 0 / 0.36);
+  background: rgb(255 199 0 / 0.06);
+}

@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import { RoutineItem } from '../types';
+import type { PairedPcRecord } from '../lib/crypto';
+import { WorkerRemindersSection } from './WorkerRemindersSection';
 import {
   ChevronLeftIcon,
   ClockIcon,
@@ -97,6 +99,7 @@ function formatTime12(hhmm: string) {
 
 interface AutomationsPageProps {
   routines: RoutineItem[];
+  pairedPc: PairedPcRecord | null;
   onBack: () => void;
   onSaveRoutine: (r: RoutineItem) => void;
   onDeleteRoutine: (id: string) => void;
@@ -105,6 +108,7 @@ interface AutomationsPageProps {
 
 export const AutomationsPage: React.FC<AutomationsPageProps> = ({
   routines,
+  pairedPc,
   onBack,
   onSaveRoutine,
   onDeleteRoutine,
@@ -321,6 +325,8 @@ export const AutomationsPage: React.FC<AutomationsPageProps> = ({
               </p>
             </div>
           )}
+
+          <WorkerRemindersSection pairedPc={pairedPc} />
 
           <section className="mt-10">
             <div className="mb-4 flex items-center">
