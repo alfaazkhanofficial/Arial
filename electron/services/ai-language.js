@@ -1,90 +1,228 @@
 'use strict';
 
+// ═══════════════════════════════════════════════════════════════
+//  AI Language Service — 79 Stonic-parity languages + BCP-47 STT map
+// ═══════════════════════════════════════════════════════════════
+
 const fs = require('fs');
 const path = require('path');
 
-const LANGUAGE_OPTIONS = Object.freeze([
-  { code: 'auto', bcp47: 'auto', name: 'Auto (Detect language)', native: 'Auto (Detect language)', label: 'Auto (Detect language)', featured: true },
-  { code: 'en-US', bcp47: 'en-US', name: 'English (US)', native: 'English (US)', label: 'English (US)', featured: true },
-  { code: 'ur-PK', bcp47: 'ur-PK', name: 'Urdu', native: 'اردو', label: 'Urdu', featured: true },
-  { code: 'hi-IN', bcp47: 'hi-IN', name: 'Hindi', native: 'हिन्दी', label: 'Hindi', featured: true },
-  { code: 'ar-EG', bcp47: 'ar-EG', name: 'Arabic', native: 'العربية', label: 'Arabic', featured: true },
-  { code: 'es-ES', bcp47: 'es-ES', name: 'Spanish', native: 'Español', label: 'Spanish', featured: true },
-  { code: 'fr-FR', bcp47: 'fr-FR', name: 'French', native: 'Français', label: 'French', featured: true },
-  { code: 'de-DE', bcp47: 'de-DE', name: 'German', native: 'Deutsch', label: 'German', featured: true },
-  { code: 'zh-CN', bcp47: 'zh-CN', name: 'Chinese (Simplified)', native: '简体中文', label: 'Chinese (Simplified)', featured: true },
-  { code: 'ja-JP', bcp47: 'ja-JP', name: 'Japanese', native: '日本語', label: 'Japanese', featured: true },
-  { code: 'ko-KR', bcp47: 'ko-KR', name: 'Korean', native: '한국어', label: 'Korean', featured: false },
-  { code: 'pt-BR', bcp47: 'pt-BR', name: 'Portuguese', native: 'Português', label: 'Portuguese', featured: false },
-  { code: 'ru-RU', bcp47: 'ru-RU', name: 'Russian', native: 'Русский', label: 'Russian', featured: false },
-  { code: 'tr-TR', bcp47: 'tr-TR', name: 'Turkish', native: 'Türkçe', label: 'Turkish', featured: false },
-  { code: 'it-IT', bcp47: 'it-IT', name: 'Italian', native: 'Italiano', label: 'Italian', featured: false },
-  { code: 'nl-NL', bcp47: 'nl-NL', name: 'Dutch', native: 'Nederlands', label: 'Dutch', featured: false },
-  { code: 'pl-PL', bcp47: 'pl-PL', name: 'Polish', native: 'Polski', label: 'Polish', featured: false },
-  { code: 'id-ID', bcp47: 'id-ID', name: 'Indonesian', native: 'Bahasa Indonesia', label: 'Indonesian', featured: false },
-  { code: 'vi-VN', bcp47: 'vi-VN', name: 'Vietnamese', native: 'Tiếng Việt', label: 'Vietnamese', featured: false },
-  { code: 'th-TH', bcp47: 'th-TH', name: 'Thai', native: 'ไทย', label: 'Thai', featured: false },
-  { code: 'bn-BD', bcp47: 'bn-BD', name: 'Bengali', native: 'বাংলা', label: 'Bengali', featured: false },
-  { code: 'pa-IN', bcp47: 'pa-IN', name: 'Punjabi', native: 'ਪੰਜਾਬੀ', label: 'Punjabi', featured: false },
-  { code: 'fa-IR', bcp47: 'fa-IR', name: 'Persian', native: 'فارسی', label: 'Persian', featured: false },
-  { code: 'uk-UA', bcp47: 'uk-UA', name: 'Ukrainian', native: 'Українська', label: 'Ukrainian', featured: false },
+const AUTO = 'auto';
+
+const rawLang = (id, name, native, featured = false, sttOverride = null, script = 'native') => ({
+  id,
+  code: id,
+  bcp47: id === 'hi-ur' ? 'ur-PK' : id,
+  name,
+  native,
+  label: name,
+  script,
+  stt: sttOverride || [id, 'en-US'],
+  featured,
+});
+
+const LANGUAGES = Object.freeze([
+  rawLang('en-US', 'English', 'English', true, ['en-US'], 'latin'),
+  rawLang('hi-ur', 'Hindi / Urdu', 'हिन्दी / اردو', true, ['ur-PK', 'en-US'], 'roman'),
+  rawLang('bn-BD', 'Bengali', 'বাংলা', true),
+  rawLang('af-ZA', 'Afrikaans', 'Afrikaans'),
+  rawLang('am-ET', 'Amharic', 'አማርኛ'),
+  rawLang('ar-EG', 'Arabic', 'العربية', true),
+  rawLang('hy-AM', 'Armenian', 'Հայերեն'),
+  rawLang('as-IN', 'Assamese', 'অসমীয়া'),
+  rawLang('az-AZ', 'Azerbaijani', 'Azərbaycan'),
+  rawLang('be-BY', 'Belarusian', 'Беларуская'),
+  rawLang('bs-BA', 'Bosnian', 'Bosanski'),
+  rawLang('bg-BG', 'Bulgarian', 'Български'),
+  rawLang('my-MM', 'Burmese', 'မြန်မာ'),
+  rawLang('yue-Hant-HK', 'Cantonese', '粵語'),
+  rawLang('ca-ES', 'Catalan', 'Català'),
+  rawLang('ceb', 'Cebuano', 'Cebuano'),
+  rawLang('cmn-Hans-CN', 'Chinese (Mandarin)', '中文（普通话）', true),
+  rawLang('hr-HR', 'Croatian', 'Hrvatski'),
+  rawLang('cs-CZ', 'Czech', 'Čeština'),
+  rawLang('da-DK', 'Danish', 'Dansk'),
+  rawLang('nl-NL', 'Dutch', 'Nederlands'),
+  rawLang('et-EE', 'Estonian', 'Eesti'),
+  rawLang('fil-PH', 'Filipino', 'Filipino'),
+  rawLang('fi-FI', 'Finnish', 'Suomi'),
+  rawLang('fr-FR', 'French', 'Français', true),
+  rawLang('fr-CA', 'French (Canada)', 'Français (Canada)'),
+  rawLang('gl-ES', 'Galician', 'Galego'),
+  rawLang('ka-GE', 'Georgian', 'ქართული'),
+  rawLang('de-DE', 'German', 'Deutsch', true),
+  rawLang('el-GR', 'Greek', 'Ελληνικά'),
+  rawLang('gu-IN', 'Gujarati', 'ગુજરાતી'),
+  rawLang('ha-NG', 'Hausa', 'Hausa'),
+  rawLang('he-IL', 'Hebrew', 'עברית'),
+  rawLang('hu-HU', 'Hungarian', 'Magyar'),
+  rawLang('is-IS', 'Icelandic', 'Íslenska'),
+  rawLang('id-ID', 'Indonesian', 'Bahasa Indonesia'),
+  rawLang('it-IT', 'Italian', 'Italiano', true),
+  rawLang('ja-JP', 'Japanese', '日本語', true),
+  rawLang('jv-ID', 'Javanese', 'Basa Jawa'),
+  rawLang('kn-IN', 'Kannada', 'ಕನ್ನಡ'),
+  rawLang('kk-KZ', 'Kazakh', 'Қазақ'),
+  rawLang('km-KH', 'Khmer', 'ខ្មែរ'),
+  rawLang('ko-KR', 'Korean', '한국어', true),
+  rawLang('ky-KG', 'Kyrgyz', 'Кыргызча'),
+  rawLang('lv-LV', 'Latvian', 'Latviešu'),
+  rawLang('ln-CD', 'Lingala', 'Lingála'),
+  rawLang('lt-LT', 'Lithuanian', 'Lietuvių'),
+  rawLang('mk-MK', 'Macedonian', 'Македонски'),
+  rawLang('ms-MY', 'Malay', 'Bahasa Melayu'),
+  rawLang('ml-IN', 'Malayalam', 'മലയാളം'),
+  rawLang('mt-MT', 'Maltese', 'Malti'),
+  rawLang('mr-IN', 'Marathi', 'मराठी'),
+  rawLang('mn-MN', 'Mongolian', 'Монгол'),
+  rawLang('ne-NP', 'Nepali', 'नेपाली'),
+  rawLang('nb-NO', 'Norwegian', 'Norsk'),
+  rawLang('or-IN', 'Odia', 'ଓଡ଼ିଆ'),
+  rawLang('fa-IR', 'Persian', 'فارسی'),
+  rawLang('pl-PL', 'Polish', 'Polski'),
+  rawLang('pt-BR', 'Portuguese (Brazil)', 'Português (Brasil)', true),
+  rawLang('pt-PT', 'Portuguese (Portugal)', 'Português (Portugal)'),
+  rawLang('pa-IN', 'Punjabi', 'ਪੰਜਾਬੀ'),
+  rawLang('ro-RO', 'Romanian', 'Română'),
+  rawLang('ru-RU', 'Russian', 'Русский'),
+  rawLang('sr-RS', 'Serbian', 'Српски'),
+  rawLang('sd-Arab-IN', 'Sindhi', 'سنڌي'),
+  rawLang('sk-SK', 'Slovak', 'Slovenčina'),
+  rawLang('sl-SI', 'Slovenian', 'Slovenščina'),
+  rawLang('es-ES', 'Spanish (Spain)', 'Español (España)', true),
+  rawLang('es-419', 'Spanish (Latin America)', 'Español (Latinoamérica)'),
+  rawLang('sw-KE', 'Swahili', 'Kiswahili'),
+  rawLang('sv-SE', 'Swedish', 'Svenska'),
+  rawLang('tg-TJ', 'Tajik', 'Тоҷикӣ'),
+  rawLang('te-IN', 'Telugu', 'తెలుగు'),
+  rawLang('th-TH', 'Thai', 'ไทย'),
+  rawLang('tr-TR', 'Turkish', 'Türkçe'),
+  rawLang('uk-UA', 'Ukrainian', 'Українська'),
+  rawLang('ur-PK', 'Urdu', 'اردو', false, ['ur-PK', 'en-US'], 'roman'),
+  rawLang('uz-UZ', 'Uzbek', 'Oʻzbek'),
+  rawLang('vi-VN', 'Vietnamese', 'Tiếng Việt'),
 ]);
 
-function createAiLanguageService({ userDataDir, broadcast } = {}) {
-  const filePath = path.join(userDataDir, 'ai-language.json');
-  let choice = 'auto';
+const BY_ID = new Map(LANGUAGES.map((l) => [l.id, l]));
 
-  function load() {
+function findLanguage(code) {
+  if (typeof code !== 'string' || code === AUTO) return null;
+  const direct = BY_ID.get(code);
+  if (direct) return direct;
+  const lower = code.trim().toLowerCase();
+  for (const lang of LANGUAGES) {
+    if (lang.id.toLowerCase() === lower) return lang;
+  }
+  return null;
+}
+
+function describe(lang) {
+  if (!lang) return null;
+  return {
+    id: lang.id,
+    code: lang.code,
+    bcp47: lang.bcp47,
+    name: lang.name,
+    native: lang.native,
+    script: lang.script,
+    stt: [...lang.stt],
+    featured: Boolean(lang.featured),
+  };
+}
+
+const LANGUAGE_OPTIONS = Object.freeze([
+  { id: AUTO, code: AUTO, bcp47: AUTO, name: 'Auto (Detect language)', native: 'Auto (Detect language)', label: 'Auto (Detect language)', script: 'native', stt: ['en-US'], featured: true },
+  ...LANGUAGES,
+]);
+
+class AiLanguage {
+  constructor({ userDataDir, broadcast = null, logger = console } = {}) {
+    this.file = path.join(userDataDir, 'ai-language.json');
+    this.broadcast = broadcast;
+    this.logger = logger;
+    this.choice = this._load();
+  }
+
+  _load() {
     try {
-      if (fs.existsSync(filePath)) {
-        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-        if (parsed && typeof parsed.choice === 'string' && parsed.choice.trim()) {
-          choice = parsed.choice.trim();
-        }
+      if (fs.existsSync(this.file)) {
+        const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+        const raw = typeof parsed?.choice === 'string' ? parsed.choice.trim() : '';
+        if (raw === AUTO || findLanguage(raw)) return raw;
       }
     } catch {}
-    return getState();
+    return AUTO;
   }
 
-  function save() {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, JSON.stringify({ choice, updatedAt: new Date().toISOString() }, null, 2), 'utf8');
+  _save() {
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    fs.writeFileSync(this.file, JSON.stringify({
+      choice: this.choice,
+      updatedAt: new Date().toISOString(),
+    }, null, 2), 'utf8');
   }
 
-  function getState() {
-    const mapped = LANGUAGE_OPTIONS.map((o) => ({
-      ...o,
-      id: o.code,
-      script: /^(ur|hi|ar|fa|bn|pa)/i.test(o.code) ? 'roman' : 'native',
-    }));
-    const current = mapped.find((o) => o.id === choice) || mapped[0];
+  current() {
+    return describe(findLanguage(this.choice));
+  }
+
+  getState() {
+    const cur = this.current();
     return {
-      choice,
-      language: current && current.id !== 'auto' ? current : null,
-      options: mapped,
-      languages: mapped,
-      featured: mapped.filter((o) => o.featured),
+      choice: this.choice,
+      language: cur,
+      options: LANGUAGE_OPTIONS,
+      languages: LANGUAGES,
+      featured: LANGUAGES.filter((l) => l.featured),
     };
   }
 
-  function setLanguage(nextCode) {
-    const clean = String(nextCode || '').trim();
-    if (!clean) return { ok: false, error: 'bad_language' };
-    choice = clean;
+  setLanguage(nextCode) {
+    const raw = typeof nextCode === 'string' ? nextCode.trim() : '';
+    const valid = raw === AUTO || Boolean(findLanguage(raw));
+    if (!raw || !valid) {
+      return { ok: false, error: 'bad_language' };
+    }
+    this.choice = raw;
     try {
-      save();
+      this._save();
     } catch (err) {
+      this.logger.warn?.('[Language] pasand save nahi hui:', err?.message || err);
       return { ok: false, error: 'save_failed', detail: err?.message };
     }
-    const state = getState();
-    if (typeof broadcast === 'function') {
-      try { broadcast('language:state', state); } catch {}
-    }
+    const state = this.getState();
+    this._broadcast(state);
     return { ok: true, state };
   }
 
-  load();
-  return { getState, setLanguage, LANGUAGE_OPTIONS };
+  _broadcast(state) {
+    if (typeof this.broadcast === 'function') {
+      try { this.broadcast('language:state', state); } catch {}
+    }
+  }
 }
 
-module.exports = { createAiLanguageService, LANGUAGE_OPTIONS };
+function createAiLanguageService(opts = {}) {
+  const svc = new AiLanguage(opts);
+  return {
+    getState: () => svc.getState(),
+    setLanguage: (code) => svc.setLanguage(code),
+    current: () => svc.current(),
+    findLanguage,
+    describe,
+    AiLanguage,
+    LANGUAGE_OPTIONS,
+    LANGUAGES,
+    AUTO,
+  };
+}
+
+module.exports = {
+  createAiLanguageService,
+  AiLanguage,
+  LANGUAGE_OPTIONS,
+  LANGUAGES,
+  AUTO,
+  findLanguage,
+  describe,
+};

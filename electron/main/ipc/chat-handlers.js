@@ -15,7 +15,17 @@ function ensureServices() {
     const getDir = () => path.join(app.getPath('userData'), 'chat_store');
     _chatHistory = createChatHistory({ getDir });
     _chatCarry = createChatCarry({ getDir });
-    _chatIndex = createChatIndex({ chatHistory: _chatHistory });
+    _chatIndex = createChatIndex({
+      chatHistory: _chatHistory,
+      chatCarry: _chatCarry,
+      getDir,
+      getRecordDir: () => path.join(app.getPath('userData'), 'chat-transcripts'),
+      getStatePath: () => path.join(app.getPath('userData'), 'chat-transcripts', 'state.json'),
+      getDbPath: () => path.join(app.getPath('userData'), 'chat-index.sqlite'),
+      getUserDataDir: () => app.getPath('userData'),
+      getSessionsDir: () => path.join(app.getPath('userData'), 'sessions'),
+      getChatsPath: () => path.join(app.getPath('userData'), 'chats.json'),
+    });
   }
   return { chatHistory: _chatHistory, chatCarry: _chatCarry, chatIndex: _chatIndex };
 }
@@ -41,10 +51,24 @@ function registerChatHandlers() {
     return chatHistory.read(chatId, { limit, offset, before });
   });
 
-  handle('chat-history:clear', async (_ev, { chatId } = {}) => {
-    const { chatHistory, chatCarry } = ensureServices();
-    chatCarry.clear(chatId);
-    return chatHistory.clear(chatId);
+  handle('chat-history:clear', async (_ev, args = {}) => {
+    const { chatIndex } = ensureServices();
+    const { chatId, characterId, keepChats, keepSessions, protect, sessions } = args || {};
+    if (chatId) {
+      return await chatIndex.clear(chatId, { sessions });
+    }
+    return await chatIndex.clearAll({ characterId, keepChats, keepSessions, protect });
+  });
+
+  handle('chat-history:clear-all', async (_ev, args = {}) => {
+    const { chatIndex } = ensureServices();
+    return await chatIndex.clearAll(args || {});
+  });
+
+  handle('chat-recall:stats', async () => {
+    const { chatIndex } = ensureServices();
+    await chatIndex.flush();
+    return chatIndex.stats();
   });
 
   handle('chat-history:import-legacy', async (_ev, { chats } = {}) => {
@@ -73,4 +97,10 @@ function registerChatHandlers() {
   });
 }
 
-module.exports = { registerChatHandlers };
+async function shutdownChatServices() {
+  if (_chatIndex && typeof _chatIndex.shutdown === 'function') {
+    await _chatIndex.shutdown();
+  }
+}
+
+module.exports = { registerChatHandlers, ensureServices, shutdownChatServices };

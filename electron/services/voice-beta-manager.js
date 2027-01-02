@@ -67,7 +67,7 @@ const path = require('path');
 const readline = require('readline');
 const keyStore = require('./key-store');
 const voiceRuntime = require('./voice-runtime');
-const { killProcessTree } = require('./computer-runtime');
+const { findPythonRuntimeRoot, killProcessTree, pythonSpawnEnv } = require('./python-runtime');
 const webSearch = require('./web-search');
 const activeCharacterService = require('./active-character');
 const { sanitizeLegacyIdentityText } = require('./arial-identity');
@@ -190,6 +190,19 @@ const RUN_ROUTES = new Set(['anthropic', 'openrouter', 'gemini']);
 const RUN_KIND = /^[a-z0-9_]{1,40}$/;
 const RUN_TOOL = /^[A-Za-z0-9_.-]{1,64}$/;
 const RUN_MAX_TOOLS = 20;
+const RECALL_ID = /^[A-Za-z0-9_.-]{1,64}$/;
+const MAX_RECALL_TEXT = 500;
+const MAX_RECALL_NOTE = 2500;
+const CHAT_ID = /^[A-Za-z0-9_.-]{1,64}$/;
+const SOUL_MODES = new Set(['moment', 'sleep']);
+const SOUL_STATUSES = new Set(['done', 'failed', 'stopped']);
+const SOUL_STEP_TOOLS = new Set(['read', 'write']);
+const MAX_SOUL_SYSTEM_CHARS = 18000;
+const MAX_SOUL_PROMPT_CHARS = 60000;
+const MAX_SOUL_IMAGES = 4;
+const MAX_SOUL_IMAGE_CHARS = 4000000;
+const MAX_SOUL_TEXT_CHARS = 24000;
+const SOUL_IMAGE_DATA = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
 
 // Chat box se aayi wo files jin ki disk par koi jagah nahi (paste ki gayi
 // tasveer): dimagh unhein khol sake, is liye yahan rakhi jati hain. Har bhejne
@@ -236,10 +249,11 @@ const LEGACY_CACHE_SWEEP_DELAY_MS = 60 * 1000;
  *   nishan nahi        pehle jaisa: .pyc user ke data folder mein (dev, Mac,
  *                      purana build) — install folder mein kabhi kuch nahi likha jata.
  */
-function engineLaunch({ runtime, userDataDir, baseEnv, token, parentPid, logPath, spawnedAt = Date.now() }) {
+function engineLaunch({ runtime, server, userDataDir, baseEnv, token, parentPid, logPath, spawnedAt = Date.now() }) {
   const shipped = Boolean(runtime && runtime.bytecode);
+  const script = server || runtime.server;
   const env = {
-    ...baseEnv,
+    ...pythonSpawnEnv(baseEnv, runtime),
     PYTHONIOENCODING: 'utf-8',
     PYTHONUTF8: '1',
     PYTHONUNBUFFERED: '1',
@@ -270,7 +284,7 @@ function engineLaunch({ runtime, userDataDir, baseEnv, token, parentPid, logPath
   for (const name of Object.keys(env)) {
     if (/^(ANTHROPIC_|CLAUDE_|CLAUDECODE)/i.test(name)) delete env[name];
   }
-  return { args: shipped ? ['-B', runtime.server] : [runtime.server], env, shipped };
+  return { args: shipped ? ['-B', script] : [script], env, shipped };
 }
 
 /**
@@ -323,7 +337,7 @@ class VoiceBetaManager {
    * @param {typeof fetch} [opts.fetchImpl]  test ke liye
    * @param {() => {ok: boolean, python: string|null, server: string|null, missing: string[]}} [opts.describeRuntime]
    */
-  constructor({ userDataDir, getAppGeminiKey, getAppOpenRouterKey, isAllowed, describeRuntime, getCloudState, getCloudAccess, fetchImpl, availableProviders, recordRun } = {}) {
+  constructor({ userDataDir, getAppGeminiKey, getAppOpenRouterKey, isAllowed, describeRuntime, getCloudState, getCloudAccess, fetchImpl, availableProviders, recordRun, recallNote } = {}) {
     this._available = availableProviders || AVAILABLE_PROVIDERS;
     // Kaam ka hisaab kahan jaye (test apna deta hai). telemetry pehli zaroorat par load.
     this._recordRun = recordRun || ((run) => require('./telemetry').recordRun(run));
@@ -358,6 +372,10 @@ class VoiceBetaManager {
     this._workCloud = null;         // { at, cloud } — kaam ke liye Cloud gateway ka taaza jawab (WORK_CLOUD_TTL_MS)
     this._visualRuns = new Set();   // Visual Hub ke chalte visuals (engine band ho to renderer ko "nakaam")
     this._worldRuns = new Set();    // Your world ke chalte briefs (engine band ho to renderer ko "nakaam")
+    this._soulRuns = new Set();     // Soul reflection runs (engine band ho to renderer ko "nakaam")
+    this._recallNote = typeof recallNote === 'function' ? recallNote : null;
+    this._talkChatId = '';
+    this._talkPeople = null;
   }
 
   setWindow(win) { this.mainWindow = win; }
@@ -375,25 +393,33 @@ class VoiceBetaManager {
   /** User ki skills (services/skills/library.js) — engine ko har session / kaam par taaza. */
   setSkills(library) { this.skills = library || null; }
 
-  /** Voice ID service (services/voice-id.js) — speaker recognition & filtering. */
+  /** Voice ID service (services/voice-id/service.js) — speaker recognition & filtering. */
   setVoices(service) { this.voices = service || null; }
 
-  async onVoicesChanged() {
-    if (!this.child || this.state !== 'ready') return { ok: true, pushed: false };
-    const people = this._peoplePayload();
-    if (!people) return { ok: true, pushed: false };
+  async pushPeople() {
+    if (!this.child || this.state !== 'ready') return { live: false };
+    const people = this._peoplePayload(this._talkPeople?.userName || '');
+    if (!people || !people.on) return { live: !people };
     try {
-      await this._request('POST', '/beta/people', people);
-      return { ok: true, pushed: true };
+      const res = await this._request('POST', '/beta/people', people);
+      return { live: res.status === 200 && res.data?.live === true };
     } catch {
-      return { ok: false, pushed: false };
+      return { live: false };
     }
   }
 
-  _peoplePayload() {
+  async onVoicesChanged() {
+    return this.pushPeople();
+  }
+
+  async peopleSupport() {
+    return true;
+  }
+
+  _peoplePayload(userName = '') {
     if (!this.voices || typeof this.voices.forEngine !== 'function') return null;
     try {
-      return this.voices.forEngine() || null;
+      return this.voices.forEngine(userName) || null;
     } catch {
       return null;
     }
@@ -639,6 +665,9 @@ class VoiceBetaManager {
     } catch (err) {
       console.error('[VoiceBeta] settings likhi nahi ja sakin:', err.message);
       return { ok: false, code: 'save_failed' };
+    }
+    if (patch.thinking !== undefined && this.child && this.state === 'ready' && this._session) {
+      this._request('POST', '/beta/thinking', { level: config.thinking }).catch(() => {});
     }
     return this.getConfig();
   }
@@ -1002,6 +1031,10 @@ class VoiceBetaManager {
           if (this.child === child) this._onVisual(message);
         } else if (message.event === 'world') {
           if (this.child === child) this._onWorld(message);
+        } else if (message.event === 'soul') {
+          if (this.child === child) this._onSoul(message);
+        } else if (message.event === 'recall') {
+          if (this.child === child) void this._onRecall(message);
         } else if (message.event === 'run') {
           if (this.child === child) this._onRun(message);
         }
@@ -1023,6 +1056,7 @@ class VoiceBetaManager {
           this._failOpenWork('The engine stopped before the work finished.');
           this._failOpenVisuals();
           this._failOpenWorlds();
+          this._failOpenSouls();
         }
         if (!settled) {
           fail('engine_failed', `Engine uthte hi band ho gaya (code ${code ?? signal}). ${this._tail()}`);
@@ -1063,8 +1097,13 @@ class VoiceBetaManager {
         event: 'step', id: this._screen.id, step: Number(message.step) || 0, max_steps: this._screen.maxSteps,
         thought: clean(message.label, 120), action: '',
       });
+    } else if (phase === 'where' && this._screen) {
+      this._overlayEvent({ event: 'screen_area', id: this._screen.id, area: message.area });
     } else if (phase === 'end') {
-      this._endScreen(['done', 'stopped', 'interrupted'].includes(message.status) ? message.status : 'done', Number(message.steps) || undefined);
+      this._endScreen(
+        ['done', 'stopped', 'interrupted', 'max_steps', 'limit', 'failed'].includes(message.status) ? message.status : 'done',
+        Number(message.steps) || undefined,
+      );
     }
   }
 
@@ -1594,6 +1633,200 @@ class VoiceBetaManager {
     } catch { /* window ja chuki */ }
   }
 
+  /** Live conversation chat-index recall bridge (`/beta/recall-result`). */
+  async _onRecall(message) {
+    const id = typeof message?.id === 'string' ? message.id : '';
+    if (!RECALL_ID.test(id)) return;
+    const chatId = this._talkChatId;
+    let result = null;
+    if (this._recallNote && chatId && typeof message?.text === 'string') {
+      try {
+        result = await this._recallNote({ text: message.text.slice(0, MAX_RECALL_TEXT), chatId });
+      } catch {
+        result = null;
+      }
+    }
+    const note = result && typeof result.note === 'string' && result.note ? result.note.slice(0, MAX_RECALL_NOTE) : null;
+    const off = Boolean(this._recallNote && chatId && result?.off === true);
+    try {
+      await this._request('POST', '/beta/recall-result', off ? { id, note, off: true } : { id, note });
+    } catch { /* engine ja chuka */ }
+  }
+
+  /** Background soul reflection (moment / sleep modes) via `/soul/think`. */
+  async soulThink({ run, mode, system, prompt, images } = {}) {
+    const runId = String(run || '');
+    const soulMode = SOUL_MODES.has(mode) ? mode : '';
+    const systemText = typeof system === 'string' ? expandPromptMarkers(system.trim()) : '';
+    const promptText = typeof prompt === 'string' ? expandPromptMarkers(prompt.trim()) : '';
+    if (!WORK_ID.test(runId) || !soulMode || !systemText || !promptText) {
+      return { ok: false, code: 'bad_request' };
+    }
+    const validImages = (Array.isArray(images) ? images : [])
+      .filter((img) => typeof img === 'string' && img.length <= MAX_SOUL_IMAGE_CHARS && SOUL_IMAGE_DATA.test(img))
+      .slice(0, MAX_SOUL_IMAGES);
+    const config = this._read();
+    const route = this._workRoute(config);
+    const fail = (code, message = '') => {
+      console.warn(`[VoiceBeta] ruh ki soch shuru na ho saki: ${code}${message ? ` — ${String(message).slice(0, 200)}` : ''}`);
+      return { ok: false, code, ...(message ? { message } : null) };
+    };
+    if (!route.ok) return fail(route.code);
+    if (!this.fileMemory || typeof this.fileMemory.agentSetup !== 'function') return fail('no_memory');
+    let setup = null;
+    try { setup = await this.fileMemory.agentSetup(); } catch { setup = null; }
+    const memoryDir = setup?.ok && setup.dir ? this._memoryDir(setup.dir) : '';
+    if (!memoryDir) return fail('no_memory');
+
+    this._cancelIdleStop();
+    try {
+      await this._ensureEngine();
+      let cloud = null;
+      if (route.mode === 'cloud') {
+        const opened = await this._workCloudSession(config);
+        if (!opened.ok) return fail(opened.code, opened.message || '');
+        if (opened.cloud.brain_provider !== 'anthropic') return fail('cloud_no_agent');
+        cloud = opened.cloud;
+      }
+      const payload = this._enginePayload(config, null, cloud, null);
+      if (payload.keys) {
+        const brainIsGemini = payload.brain?.provider === 'gemini';
+        payload.keys = { ...payload.keys, gemini: brainIsGemini ? payload.keys.gemini : '', gemini_backup: '' };
+      }
+      const fullSystem = `${systemText}\n\n${String(setup.rules || '')}`.trim();
+      const maxSysLen = fullSystem.includes('@@STONIC:') ? MAX_SOUL_SYSTEM_CHARS * 4 : MAX_SOUL_SYSTEM_CHARS;
+      if (fullSystem.length > maxSysLen) return fail('bad_request', 'system prompt too long');
+
+      this._soulRuns.add(runId);
+      const res = await this._request('POST', '/soul/think', {
+        run: runId,
+        mode: soulMode,
+        system: fullSystem,
+        prompt: promptText.slice(0, MAX_SOUL_PROMPT_CHARS),
+        images: validImages,
+        config: payload,
+        memory_dir: memoryDir,
+      });
+      if (res.status !== 200 || !res.data?.ok) {
+        this._soulRuns.delete(runId);
+        return fail(res.data?.code || 'soul_rejected', res.data?.message || '');
+      }
+      return { ok: true, run: runId, route: route.mode === 'cloud' ? 'cloud' : route.provider };
+    } catch (err) {
+      this._soulRuns.delete(runId);
+      return fail(err?.code || 'engine_failed', err?.message || String(err));
+    } finally {
+      this._idleAfterVisual();
+    }
+  }
+
+  /** Stop an active soul reflection run. */
+  async soulStop({ run } = {}) {
+    const runId = String(run || '');
+    if (!WORK_ID.test(runId)) return { ok: false, code: 'bad_request' };
+    if (!this.child || this.state !== 'ready') return { ok: true, stopped: false };
+    try {
+      const res = await this._request('POST', '/soul/stop', { run: runId });
+      return { ok: true, stopped: Boolean(res.data?.stopped) };
+    } catch {
+      return { ok: true, stopped: false };
+    }
+  }
+
+  _onSoul(message) {
+    const run = String(message.run || '');
+    const kind = String(message.kind || '');
+    if (!WORK_ID.test(run) || !this._soulRuns.has(run)) return;
+    if (kind === 'started') {
+      this._sendSoul({ run, kind, images: Number(message.images) || 0 });
+    } else if (kind === 'step') {
+      const tool = String(message.tool || '');
+      if (!SOUL_STEP_TOOLS.has(tool)) return;
+      this._sendSoul({
+        run,
+        kind,
+        tool,
+        file: clean(message.file, 120),
+        action: clean(message.action, 12),
+        n: Number(message.n) || 0,
+      });
+    } else if (kind === 'done') {
+      this._soulRuns.delete(run);
+      const status = SOUL_STATUSES.has(message.status) ? message.status : 'failed';
+      const writes = (Array.isArray(message.writes) ? message.writes : [])
+        .filter((w) => w && typeof w.file === 'string')
+        .slice(0, 20)
+        .map((w) => ({ file: clean(w.file, 120), action: w.action === 'created' ? 'created' : 'updated' }));
+      const errTag = message.error ? ` (${clean(message.error, 40)}${message.detail ? `: ${clean(message.detail, 200)}` : ''})` : '';
+      const secs = Math.round((Number(message.ms) || 0) / 100) / 10;
+      console.log(`[VoiceBeta] ruh (${clean(message.mode, 8)}) ${status}${errTag} — ${Number(message.reads) || 0} parhi, ${writes.length} likhi, ${secs} s`);
+      this._sendSoul({
+        run,
+        kind,
+        status,
+        error: clean(message.error, 40),
+        detail: clean(message.detail, 300),
+        text: typeof message.text === 'string' ? message.text.slice(0, MAX_SOUL_TEXT_CHARS) : '',
+        writes,
+        reads: Number(message.reads) || 0,
+        ms: Number(message.ms) || 0,
+        model: clean(message.model, 80),
+        ...(Number.isFinite(message.cost_usd) ? { costUsd: Number(message.cost_usd) } : null),
+      });
+      this._idleAfterVisual();
+    }
+  }
+
+  _sendSoul(event) {
+    try {
+      const win = this.mainWindow;
+      if (win && !win.isDestroyed()) win.webContents.send('voice-beta:soul', event);
+    } catch { /* window ja chuki */ }
+  }
+
+  _failOpenSouls() {
+    for (const run of this._soulRuns) {
+      this._sendSoul({ run, kind: 'done', status: 'failed', error: 'engine_stopped', detail: '', text: '', writes: [], reads: 0, ms: 0, model: '' });
+    }
+    this._soulRuns.clear();
+  }
+
+  /** Compact active conversation context now (`/beta/compact`). */
+  async compact() {
+    if (!this.child || this.state !== 'ready') return { ok: false, code: 'engine_stopped' };
+    try {
+      const res = await this._request('POST', '/beta/compact', {});
+      return res.status === 200 ? { ok: true, ...(res.data || {}) } : { ok: false, code: res.data?.code || 'compact_failed', message: res.data?.message || '' };
+    } catch (err) {
+      return { ok: false, code: err?.code || 'engine_failed', message: err?.message || String(err) };
+    }
+  }
+
+  /** Query live agent context token usage (`/beta/context`). */
+  async contextUsage() {
+    if (!this.child || this.state !== 'ready') return { ok: false, code: 'engine_stopped' };
+    try {
+      const res = await this._request('GET', '/beta/context');
+      return res.status === 200 ? { ok: true, ...(res.data || {}) } : { ok: false, code: res.data?.code || 'context_unavailable' };
+    } catch (err) {
+      return { ok: false, code: err?.code || 'engine_failed', message: err?.message || String(err) };
+    }
+  }
+
+  /** Update thinking effort live without restarting session (`/beta/thinking`). */
+  async setThinking(level) {
+    if (!THINKING.includes(level)) return { ok: false, code: 'bad_thinking' };
+    const saved = this.saveConfig({ thinking: level });
+    if (saved && saved.ok === false) return saved;
+    if (!this.child || this.state !== 'ready') return { ok: true, applied: false, level };
+    try {
+      const res = await this._request('POST', '/beta/thinking', { level });
+      return res.status === 200 ? { ok: true, ...(res.data || {}) } : { ok: false, code: res.data?.code || 'thinking_rejected' };
+    } catch (err) {
+      return { ok: false, code: err?.code || 'engine_failed', message: err?.message || String(err) };
+    }
+  }
+
   /** Engine band ho gaya: chalte briefs renderer mein "atke" na rahein. */
   _failOpenWorlds() {
     for (const run of this._worldRuns) {
@@ -1774,7 +2007,7 @@ class VoiceBetaManager {
    * Beta khula: engine uthao, settings do. Jawab mein wo pata jis par renderer
    * WebRTC ka offer bhejta hai.
    */
-  async start({ character, agent, startedAt } = {}) {
+  async start({ character, agent, startedAt, chatId } = {}) {
     this._cancelIdleStop();
     const config = this._read();
     const missing = this._missing(config);
@@ -1797,6 +2030,8 @@ class VoiceBetaManager {
       const payload = this._enginePayload(config, character, cloud, agent);
       // "Start" ka hisaab engine ke log mein (voice-beta.log) — kis qadam ne kitna waqt liya.
       if (starting) payload.timing = startTiming({ startedAt, engineWaitMs, gatewayMs });
+      const safeChatId = typeof chatId === 'string' && CHAT_ID.test(chatId) ? chatId : '';
+      if (starting && this._recallNote && safeChatId) payload.recall = true;
       // Engine ka faisla: dimagh kaam bhi karega (Claude) ya sirf baat. App ki
       // chat isi se jaanti hai ke ek "baari" kab poori hui.
       let agentOn = false;
@@ -1809,6 +2044,8 @@ class VoiceBetaManager {
         // Web search (aur aage koi bhi tool jo key maange) isi raaste par chale
         // jis par ye baat-cheet shuru hui — beech mein Settings badlein to bhi.
         this._session = { mode: cloud ? 'cloud' : 'custom', provider: cloud ? null : this._provider(config) };
+        this._talkChatId = safeChatId;
+        this._talkPeople = { allowed: true, on: Boolean(payload.people?.on), userName: clean(agent?.user_name, 60) };
         // Naya (ya garam) engine: use pata ho ke mouse abhi kis ke paas hai.
         await this._pushMouse();
       }
@@ -1916,6 +2153,8 @@ class VoiceBetaManager {
   async leave() {
     this._endScreen('stopped');
     this._session = null;
+    this._talkChatId = '';
+    this._talkPeople = null;
     if (!this.child) return { ok: true };
     if (this.state === 'ready') {
       try { await this._request('POST', '/beta/forget'); } catch { /* engine ja chuka */ }
@@ -1934,7 +2173,7 @@ class VoiceBetaManager {
     this._idleTimer = setTimeout(() => {
       this._idleTimer = null;
       if (this._classicLive) return;
-      if (this._workTasks.size > 0 || this._visualRuns.size > 0 || this._worldRuns.size > 0) this._scheduleIdleStop(ms);
+      if (this._workTasks.size > 0 || this._visualRuns.size > 0 || this._worldRuns.size > 0 || this._soulRuns.size > 0) this._scheduleIdleStop(ms);
       else this.stop();
     }, ms);
     if (typeof this._idleTimer.unref === 'function') this._idleTimer.unref();
@@ -2030,7 +2269,10 @@ class VoiceBetaManager {
     this._failOpenWork('The engine was stopped before the work finished.');
     this._failOpenVisuals();
     this._failOpenWorlds();
+    this._failOpenSouls();
     this._session = null;
+    this._talkChatId = '';
+    this._talkPeople = null;
     this._workCloud = null;
     const child = this.child;
     this.child = null;

@@ -2,10 +2,12 @@ import React, { useState } from 'react';
 import { RoutineItem } from '../types';
 import type { PairedPcRecord } from '../lib/crypto';
 import { WorkerRemindersSection } from './WorkerRemindersSection';
+import { MarkdownText } from './MarkdownText';
 import {
   ChevronLeftIcon,
   ClockIcon,
   EllipsisIcon,
+  FileTextIcon,
   ListTodoIcon,
   PauseIcon,
   PencilIcon,
@@ -116,6 +118,7 @@ export const AutomationsPage: React.FC<AutomationsPageProps> = ({
 }) => {
   const [menuId, setMenuId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [historyRoutine, setHistoryRoutine] = useState<RoutineItem | null>(null);
   const [editor, setEditor] = useState<{
     id: string | null;
     name: string;
@@ -221,7 +224,7 @@ export const AutomationsPage: React.FC<AutomationsPageProps> = ({
                       >
                         <ZapIcon className="h-[22px] w-[22px]" strokeWidth={1.5} />
                       </span>
-                      <button type="button" onClick={() => openEdit(r)} className="min-w-0 flex-1 text-left">
+                      <button type="button" onClick={() => setHistoryRoutine(r)} className="min-w-0 flex-1 text-left">
                         <span
                           className={`block truncate text-[16px] font-medium tracking-tight ${
                             paused ? 'text-j-text-secondary' : 'text-white'
@@ -229,7 +232,10 @@ export const AutomationsPage: React.FC<AutomationsPageProps> = ({
                         >
                           {r.name}
                         </span>
-                        <span className="mt-1 block truncate text-[13px] text-j-text-muted">{schedLabel}</span>
+                        <span className="mt-1 block truncate text-[13px] text-j-text-muted">
+                          {schedLabel}
+                          {(r.runCount || r.runs?.length) ? ` · ${r.runCount || r.runs?.length} runs` : ''}
+                        </span>
                       </button>
 
                       <div className="flex shrink-0 items-center gap-2.5">
@@ -259,6 +265,17 @@ export const AutomationsPage: React.FC<AutomationsPageProps> = ({
 
                     {menuId === r.id && (
                       <div className="flex overflow-hidden border-t border-white/[0.06] bg-[#05080a]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuId(null);
+                            setHistoryRoutine(r);
+                          }}
+                          className="flex flex-1 items-center justify-center gap-1.5 py-3.5 text-[13px] font-medium text-white/80 active:bg-white/[0.04]"
+                        >
+                          <FileTextIcon className="h-[15px] w-[15px]" strokeWidth={1.75} />
+                          Results
+                        </button>
                         {onRunRoutine && (
                           <button
                             type="button"
@@ -269,7 +286,7 @@ export const AutomationsPage: React.FC<AutomationsPageProps> = ({
                             className="flex flex-1 items-center justify-center gap-1.5 py-3.5 text-[13px] font-medium text-j-cyan active:bg-white/[0.04]"
                           >
                             <ZapIcon className="h-[15px] w-[15px]" strokeWidth={1.75} />
-                            Run now
+                            Run
                           </button>
                         )}
                         <button
@@ -374,6 +391,83 @@ export const AutomationsPage: React.FC<AutomationsPageProps> = ({
           </section>
         </div>
       </div>
+
+      {/* Past results bottom sheet */}
+      {historyRoutine && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 backdrop-blur-sm sm:items-center"
+          onClick={() => setHistoryRoutine(null)}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${historyRoutine.name} — past results`}
+            className="flex h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl border-t border-j-steel/60 bg-[#0b1217] pb-safe sm:rounded-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <header className="flex items-center justify-between border-b border-white/[0.07] px-5 py-4">
+              <div className="min-w-0">
+                <p className="truncate text-[17px] font-semibold text-white">{historyRoutine.name}</p>
+                <p className="mt-0.5 text-[12px] text-j-text-muted">
+                  {(historyRoutine.runCount || historyRoutine.runs?.length || 0) === 0
+                    ? 'Not run yet'
+                    : `${historyRoutine.runCount || historyRoutine.runs?.length} completed`}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHistoryRoutine(null)}
+                aria-label="Close"
+                className="-mr-2 flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-j-text-secondary active:bg-white/5"
+              >
+                <XIcon className="h-5 w-5" />
+              </button>
+            </header>
+
+            <div className="custom-scrollbar flex-1 space-y-3 overflow-y-auto px-5 py-5 pb-24">
+              {(!historyRoutine.runs || historyRoutine.runs.length === 0) ? (
+                <div className="flex flex-col items-center py-12 text-center">
+                  <ClockIcon className="h-9 w-9 text-white/20" />
+                  <p className="mt-3 text-[14px] font-medium text-white/70">No runs yet</p>
+                  <p className="mt-1 max-w-[260px] text-[12.5px] leading-relaxed text-j-text-muted">
+                    The first one arrives at the time you set. A copy is saved here too.
+                  </p>
+                  {onRunRoutine && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onRunRoutine(historyRoutine);
+                        setHistoryRoutine(null);
+                      }}
+                      className="btn-ice mt-5 h-10 px-5 text-[13.5px]"
+                    >
+                      Run now
+                    </button>
+                  )}
+                </div>
+              ) : (
+                historyRoutine.runs.map((run) => (
+                  <article key={run.id} className="rounded-2xl border border-white/[0.08] bg-white/[0.03] p-4">
+                    <div className="mb-2 flex items-center justify-between gap-2 text-[12px]">
+                      <span className={run.status === 'failed' ? 'font-semibold text-red-400' : 'font-semibold text-j-cyan'}>
+                        {run.status === 'failed' ? 'Failed' : 'Completed'}
+                      </span>
+                      <span className="font-mono text-white/45">
+                        {new Date(run.at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+                      </span>
+                    </div>
+                    {run.error ? (
+                      <p className="text-[13.5px] text-red-300">{run.error}</p>
+                    ) : (
+                      <MarkdownText text={run.text || ''} />
+                    )}
+                  </article>
+                ))
+              )}
+            </div>
+          </section>
+        </div>
+      )}
 
       {/* Create / Edit Routine Modal */}
       {editor && (

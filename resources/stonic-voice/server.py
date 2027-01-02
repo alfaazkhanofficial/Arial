@@ -87,8 +87,9 @@ from pipecat.transports.smallwebrtc.request_handler import (  # noqa: E402
     SmallWebRTCRequestHandler,
 )
 
-from stonic_voice import __version__, gemini_relay, hands, pipeline, providers, visual, work, world  # noqa: E402
+from stonic_voice import __version__, gemini_relay, hands, pipeline, providers, recall, soul, visual, work, world  # noqa: E402
 from stonic_voice.config import (  # noqa: E402
+    THINKING_LEVELS,
     ConfigError,
     Settings,
     clear_app_config,
@@ -96,6 +97,7 @@ from stonic_voice.config import (  # noqa: E402
     load_settings,
     missing_keys,
     set_app_config,
+    set_people,
 )
 
 handler = SmallWebRTCRequestHandler()
@@ -184,6 +186,7 @@ async def lifespan(_app: FastAPI):
         await work.close_all()
         await visual.close_all()
         await world.close_all()
+        await soul.close_all()
         await gemini_relay.close()
         await handler.close()
 
@@ -269,13 +272,11 @@ async def configure(request: Request):
 async def configure_people(request: Request):
     """Enrolled Voice ID profiles & speaker filtering rules."""
     try:
-        body = await request.json()
+        payload = await request.json()
     except ValueError:
-        return refuse(400, "bad_request", "JSON parha nahi gaya")
-    if not isinstance(body, dict):
-        return refuse(400, "bad_request", "object chahiye")
-    pipeline.set_people(body)
-    return {"ok": True}
+        return refuse(400, "bad_people", "JSON parha nahi gaya")
+    known = set_people(payload)
+    return {"ok": True, "people": len(known.people), "live": pipeline.set_people(known)}
 
 
 def _log_start_timing(timing: Any) -> None:
@@ -332,6 +333,18 @@ async def tool_result(request: Request):
     return {"ok": True, "delivered": pipeline.resolve_tool(body["id"], body)}
 
 
+@app.post("/beta/recall-result")
+async def recall_result(request: Request):
+    """App ki chat yaadash se mila hua recall jawab (recall.py)."""
+    try:
+        body = await request.json()
+    except ValueError:
+        return refuse(400, "bad_request", "JSON parha nahi gaya")
+    if not isinstance(body, dict) or not isinstance(body.get("id"), str):
+        return refuse(400, "bad_request", "id chahiye")
+    return {"ok": True, "delivered": recall.resolve(body)}
+
+
 @app.post("/beta/mouse")
 async def mouse(request: Request):
     """App ki khabar: Stonic ka doosra computer agent mouse chala raha hai / chhor chuka (hands.py)."""
@@ -362,6 +375,31 @@ async def cue(request: Request):
 async def interrupt():
     """Stop: jo kaam chal raha hai wo ruke, baat-cheet chalti rahe."""
     return {"ok": True, "stopped": await pipeline.interrupt_work()}
+
+
+@app.post("/beta/compact")
+async def compact():
+    """Chat ki lambi guftagu ko mukhtasar karo (manual / auto compaction)."""
+    return {"ok": True, "started": await pipeline.compact_now()}
+
+
+@app.post("/beta/thinking")
+async def thinking(request: Request):
+    """Chalti session mein dimagh ki soch badlo (low | medium | high)."""
+    try:
+        body = await request.json()
+    except ValueError:
+        return refuse(400, "bad_request", "JSON parha nahi gaya")
+    level = body.get("level") if isinstance(body, dict) else None
+    if level not in THINKING_LEVELS:
+        return refuse(400, "bad_request", "level: low | medium | high")
+    return {"ok": True, "applied": await pipeline.set_thinking(level)}
+
+
+@app.get("/beta/context")
+async def context():
+    """Chalti session ke context window ka hisaab."""
+    return {"ok": True, "context": await pipeline.context_usage()}
 
 
 # Push-to-talk ki pehle se record hui awaaz (base64) ki hadd — pipeline.MAX_BUFFERED_AUDIO_BYTES se thori upar.
@@ -545,6 +583,34 @@ async def world_stop(request: Request):
     run_id = body.get("run") if isinstance(body, dict) else ""
     try:
         return {"ok": True, "stopped": await world.stop(run_id)}
+    except ConfigError as error:
+        return refuse(400, error.code, str(error))
+
+
+@app.post("/soul/think")
+async def soul_think(request: Request):
+    try:
+        body = await request.json()
+    except ValueError:
+        return refuse(400, "bad_request", "JSON parha nahi gaya")
+    try:
+        result = await soul.think(body)
+    except ConfigError as error:
+        return refuse(400, error.code, str(error))
+    if not result.get("ok"):
+        return refuse(409, str(result.get("code") or "soul_unavailable"))
+    return result
+
+
+@app.post("/soul/stop")
+async def soul_stop(request: Request):
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    run_id = body.get("run") if isinstance(body, dict) else ""
+    try:
+        return {"ok": True, "stopped": await soul.stop(run_id)}
     except ConfigError as error:
         return refuse(400, error.code, str(error))
 

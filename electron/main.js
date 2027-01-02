@@ -3,26 +3,35 @@
 // ARIAL - Main Process (Clean Reconstructed Source)
 // ==============================================================================
 
-const { app, BrowserWindow, ipcMain, screen, nativeImage, shell, Tray, Menu, safeStorage } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, screen, nativeImage, shell, Tray, Menu, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
+const { createBootLogger, attachWindowRecovery } = require('./services/main-resilience');
+const { isQuietLaunch } = require('./services/launch-at-login');
+const { refreshShellIconsOnce } = require('./services/shell-icon-refresh');
 
 app.name = 'ARIAL';
 
 const bootLog = path.join(process.env.APPDATA || '', 'stonic_gen3', 'app_boot.log');
-try { fs.appendFileSync(bootLog, '[BOOT] ' + new Date().toISOString() + ' PID=' + process.pid + ' App loaded from ' + __dirname + '\n'); } catch (_) {}
+const bootLogger = createBootLogger({ logPath: bootLog });
+bootLogger.attachStreamGuards();
+bootLogger.appendLine('[BOOT] ' + new Date().toISOString() + ' PID=' + process.pid + ' App loaded from ' + __dirname);
 
 // Global uncaught exception and unhandled rejection hooks
 process.on('uncaughtException', (err) => {
-  const errMsg = '[ERROR] ' + new Date().toISOString() + ' PID=' + process.pid + ' Uncaught Exception: ' + (err && err.stack ? err.stack : err) + '\n';
-  try { fs.appendFileSync(bootLog, errMsg); } catch (_) {}
+  if (err && err.code === 'EPIPE') {
+    bootLogger.onStreamError(err);
+    return;
+  }
+  const errMsg = '[ERROR] ' + new Date().toISOString() + ' PID=' + process.pid + ' Uncaught Exception: ' + (err && err.stack ? err.stack : err);
+  bootLogger.appendLine(errMsg);
   console.error('[UNCAUGHT_EXCEPTION]', err);
 });
 
 process.on('unhandledRejection', (reason) => {
-  const errMsg = '[ERROR] ' + new Date().toISOString() + ' PID=' + process.pid + ' Unhandled Rejection: ' + (reason && reason.stack ? reason.stack : reason) + '\n';
-  try { fs.appendFileSync(bootLog, errMsg); } catch (_) {}
+  const errMsg = '[ERROR] ' + new Date().toISOString() + ' PID=' + process.pid + ' Unhandled Rejection: ' + (reason && reason.stack ? reason.stack : reason);
+  bootLogger.appendLine(errMsg);
   console.error('[UNHANDLED_REJECTION]', reason);
 });
 
@@ -43,6 +52,7 @@ const {
   setFaceLockManager,
   setVoiceBetaManager,
   setFileMemoryService,
+  setVoiceIdService,
   setSubAgentManager,
   setGestureControl,
   setDesktopPresence,
@@ -54,6 +64,7 @@ const {
 // Core Services & Managers
 const { MemoryService } = require('./services/memory/service');
 const { FileMemoryService } = require('./services/file-memory/service');
+const { VoiceIdService, voicesRootFor, voiceWorkerLaunch } = require('./services/voice-id');
 const { VoiceBetaManager } = require('./services/voice-beta-manager');
 const { ComputerManager } = require('./services/computer-manager');
 const { FaceLockManager } = require('./services/facelock-manager');
@@ -76,6 +87,7 @@ let desktopPresence = null;
 let gestureControl = null;
 let subAgentManager = null;
 let voiceBetaManager = null;
+let voiceIdService = null;
 let computerManager = null;
 let awarenessManager = null;
 let remoteServer = null;
@@ -240,25 +252,35 @@ async function createWindow() {
   if (gestureControl?.setWindow) gestureControl.setWindow(mainWindow);
 
   mainWindow.webContents.on('console-message', (_event, level, message, line, sourceId) => {
-    const text = '[RENDERER-CONSOLE:' + level + '] ' + message + ' (' + sourceId + ':' + line + ')\n';
-    try { fs.appendFileSync(bootLog, text); } catch (_) {}
-    console.log(text.trim());
+    const text = '[RENDERER-CONSOLE:' + level + '] ' + message + ' (' + sourceId + ':' + line + ')';
+    bootLogger.appendLine(text);
+    console.log(text);
   });
 
   mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
-    const errText = '[ERROR] ' + new Date().toISOString() + ' PID=' + process.pid + ' WebContents failed to load: ' + errorDescription + ' (' + errorCode + ') at ' + validatedURL + '\n';
-    try { fs.appendFileSync(bootLog, errText); } catch (_) {}
+    const errText = '[ERROR] ' + new Date().toISOString() + ' PID=' + process.pid + ' WebContents failed to load: ' + errorDescription + ' (' + errorCode + ') at ' + validatedURL;
+    bootLogger.appendLine(errText);
     console.error(errText);
+  });
+
+  attachWindowRecovery(mainWindow, {
+    dialog,
+    onQuit: () => app.quit(),
   });
 
   // Ready to show event
   mainWindow.once('ready-to-show', () => {
-    try { fs.appendFileSync(bootLog, '[BOOT] ' + new Date().toISOString() + ' PID=' + process.pid + ' Main window ready-to-show event fired.\n'); } catch (_) {}
-    mainWindow.show();
-    console.log(`[ARIAL] Main window displayed with title '${mainWindow.getTitle()}'.`);
+    bootLogger.appendLine('[BOOT] ' + new Date().toISOString() + ' PID=' + process.pid + ' Main window ready-to-show event fired.');
+    const quietStart = isQuietLaunch() && !isDryRun;
+    if (!quietStart) {
+      mainWindow.show();
+      console.log(`[ARIAL] Main window displayed with title '${mainWindow.getTitle()}'.`);
+    } else {
+      console.log('[ARIAL] Quiet launch active; staying ready in tray.');
+    }
 
     if (isDryRun) {
-      try { fs.appendFileSync(bootLog, '[BOOT] ' + new Date().toISOString() + ' PID=' + process.pid + ' Dry-run boot test passed successfully with title \'' + mainWindow.getTitle() + '\'. Exiting cleanly.\n'); } catch (_) {}
+      bootLogger.appendLine('[BOOT] ' + new Date().toISOString() + ' PID=' + process.pid + ' Dry-run boot test passed successfully with title \'' + mainWindow.getTitle() + '\'. Exiting cleanly.');
       console.log(`[ARIAL] Dry-run boot test passed successfully with title '${mainWindow.getTitle()}'.`);
       setTimeout(() => {
         app.exit(0);
@@ -304,7 +326,9 @@ async function createWindow() {
 
 app.whenReady().then(async () => {
   console.log('[ARIAL] Application initializing...');
-  try { fs.appendFileSync(bootLog, '[BOOT] ' + new Date().toISOString() + ' PID=' + process.pid + ' Application initializing...\n'); } catch (_) {}
+  bootLogger.appendLine('[BOOT] ' + new Date().toISOString() + ' PID=' + process.pid + ' Application initializing...');
+
+  void refreshShellIconsOnce({ app, isPackaged: app.isPackaged, delayMs: 20000 });
 
   // 1. Initialize user documents & bootstrap files (Documents/Stonic Data)
   const dataDir = ensureStonicDirectories(app);
@@ -337,9 +361,64 @@ app.whenReady().then(async () => {
           return process.env.OPENROUTER_API_KEY || '';
         }
       },
+      recallNote: async ({ text, chatId } = {}) => {
+        try {
+          const { ensureServices } = require('./main/ipc/chat-handlers');
+          return await ensureServices().chatIndex.autoRecall({ text, chatId });
+        } catch (_) {
+          return { note: null, off: false };
+        }
+      },
     });
     voiceBetaManager = voiceBetaMgr;
+    const resolveVoiceAccountKey = () => {
+      try {
+        const profPath = path.join(userDataDir, 'user_profile.json');
+        if (fs.existsSync(profPath)) {
+          const data = JSON.parse(fs.readFileSync(profPath, 'utf8'));
+          const id = String(data?.accountId || data?.id || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 60);
+          if (id) return id;
+        }
+      } catch (_) {}
+      return 'local';
+    };
+    voiceIdService = new VoiceIdService({
+      voicesRoot: voicesRootFor(app.getPath('appData')),
+      ownerProvider: resolveVoiceAccountKey,
+      launch: () => voiceWorkerLaunch({ userDataDir, baseEnv: process.env }),
+      emit: (channel, payload) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send(channel, payload);
+        }
+      },
+      onChange: () => voiceBetaMgr.pushPeople(),
+      support: () => voiceBetaMgr.peopleSupport(),
+      log: (lvl, msg) => {
+        if (lvl === 'error') console.error(msg);
+        else if (lvl === 'warn') console.warn(msg);
+        else console.log(msg);
+      },
+    });
+    const { ComputerOverlay } = require('./services/computer-overlay');
+    const voiceRuntime = require('./services/voice-runtime');
+    const voiceOverlay = new ComputerOverlay({
+      onStop: () => voiceBetaMgr.interruptWork(),
+      runtime: voiceRuntime,
+    });
+    voiceBetaMgr.setVoices(voiceIdService);
+    voiceBetaMgr.setFileMemory(fileMemoryService);
+    voiceBetaMgr.setOverlay(voiceOverlay);
+    setVoiceIdService(voiceIdService);
     computerManager = new ComputerManager({ prewarm: false });
+    const computerOverlay = new ComputerOverlay({
+      onStop: () => computerManager.stop(),
+    });
+    computerManager.setOverlay(computerOverlay);
+    computerManager.onEvent = (ev) => voiceBetaMgr.onComputerEvent(ev);
+    app.once('before-quit', () => {
+      try { voiceOverlay.destroy(); } catch (_) {}
+      try { computerOverlay.destroy(); } catch (_) {}
+    });
     faceLockManager = new FaceLockManager({ userDataDir });
     awarenessManager = new AwarenessManager({ userDataDir });
     subAgentManager = new SubAgentManager({ userDataDir });
@@ -359,6 +438,8 @@ app.whenReady().then(async () => {
         isLocked: () => faceLockManager?.isLocked?.() || false,
       });
       desktopPresence.registerIpc();
+      desktopPresence.watchScreenAgent(voiceOverlay);
+      desktopPresence.watchScreenAgent(computerOverlay);
       console.log('[ARIAL] DesktopPresence registered.');
     } catch (presErr) {
       console.warn('[ARIAL] DesktopPresence registration note:', presErr.message);
@@ -647,6 +728,7 @@ function shutdownAllServices() {
     [remoteCoordinator, 'stop'],
     [remoteServer, 'stop'],
     [voiceBetaManager, 'shutdown'],
+    [voiceIdService, 'close'],
     [computerManager, 'shutdown'],
     [awarenessManager, 'stop'],
     [pushToTalk, 'shutdown'],
@@ -657,6 +739,10 @@ function shutdownAllServices() {
       try { svc[method](); } catch (_) {}
     }
   }
+  try {
+    const { shutdownChatServices } = require('./main/ipc/chat-handlers');
+    void shutdownChatServices();
+  } catch (_) {}
   if (productionServer) {
     try { productionServer.close(); } catch (_) {}
     productionServer = null;

@@ -11,6 +11,7 @@ import {
   MicIcon,
   MicOffIcon,
   PhoneOffIcon,
+  PictureInPictureIcon,
   RefreshCwIcon,
   SmartphoneIcon,
   SwitchCameraIcon,
@@ -30,6 +31,10 @@ interface CallOverlayProps {
   callSeconds: number;
   hologramSrc: string;
   avatarEnabled: boolean;
+  canMinimize?: boolean;
+  pipActive?: boolean;
+  askingReason?: string | null;
+  onMinimizePip?: () => void;
   onToggleMute: () => void;
   onSelectAudioRoute: (route: AudioRoute) => void;
   onEndCall: () => void;
@@ -53,6 +58,10 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
   callSeconds,
   hologramSrc,
   avatarEnabled,
+  canMinimize = false,
+  pipActive = false,
+  askingReason = null,
+  onMinimizePip,
   onToggleMute,
   onSelectAudioRoute,
   onEndCall,
@@ -195,15 +204,17 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
 
   const ended = callState === 'failed';
   const mode = callState === 'connecting' ? 'linking' : callState === 'thinking' ? 'thinking' : callState === 'speaking' ? 'speaking' : 'listening';
-  const statusWord = muted
-    ? `You are muted. ${charName} cannot hear you.`
-    : callState === 'connecting'
-      ? 'Connecting…'
-      : callState === 'thinking'
-        ? 'Thinking…'
-        : callState === 'speaking'
-          ? 'Speaking'
-          : 'Listening';
+  const statusWord = askingReason
+    ? `Waiting for your OK · ${askingReason}`
+    : muted
+      ? `You are muted. ${charName} cannot hear you.`
+      : callState === 'connecting'
+        ? 'Connecting…'
+        : callState === 'thinking'
+          ? 'Thinking…'
+          : callState === 'speaking'
+            ? 'Speaking'
+            : 'Listening';
 
   const circleR = 40;
   const circleC = 2 * Math.PI * circleR;
@@ -284,10 +295,27 @@ export const CallOverlay: React.FC<CallOverlayProps> = ({
         <>
           <header className={`relative z-10 flex shrink-0 items-center justify-between gap-2 px-4 ${compact ? 'h-11' : 'h-14'}`}>
             <div className="flex min-w-0 items-center gap-2">
+              {canMinimize && !ended && onMinimizePip && (
+                <button
+                  type="button"
+                  onClick={onMinimizePip}
+                  aria-label="Minimize call"
+                  title="Minimize to floating window"
+                  className="flex h-10 items-center gap-1.5 rounded-full bg-white/[0.06] px-3 text-[12px] font-medium text-white/85 transition-colors active:bg-white/[0.12]"
+                >
+                  <PictureInPictureIcon className="h-4 w-4" strokeWidth={1.9} />
+                  <span>Minimize</span>
+                </button>
+              )}
               {!ended && (
                 <span className="inline-flex items-center gap-2 font-mono text-[12px] tracking-[0.14em] text-white/70">
                   <span className="h-2 w-2 rounded-full bg-j-green animate-pulse" />
                   {fmtDuration(callSeconds)}
+                </span>
+              )}
+              {pipActive && (
+                <span className="rounded-full bg-j-cyan/15 px-2.5 py-0.5 text-[11px] font-medium text-j-cyan">
+                  Floating
                 </span>
               )}
             </div>

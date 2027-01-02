@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ParticleOrb } from './ParticleOrb';
-import { LockIcon, MicIcon, MicOffIcon, PhoneIcon, Volume2Icon, VolumeXIcon } from './Icons';
+import { LockIcon, MicIcon, MicOffIcon, PhoneIcon, PictureInPictureIcon, Volume2Icon, VolumeXIcon } from './Icons';
+import { canUseCallPip } from '../lib/callPip';
 import '../welcome.css';
 
 interface WelcomeOverlayProps {
@@ -13,8 +14,10 @@ interface WelcomeOverlayProps {
 }
 
 type WelcomeStep = 'intro' | 'home' | 'screen' | 'buttons' | 'ready';
+type WelcomeLang = 'en' | 'hi-ur';
 
 const STEPS: WelcomeStep[] = ['intro', 'home', 'screen', 'buttons', 'ready'];
+const LANG_KEY = 'arial-remote-welcome-lang:v1';
 
 const DUST_PARTICLES = Array.from({ length: 18 }, (_, i) => ({
   x: `${((i * 37 + 11) % 94) + 3}%`,
@@ -54,12 +57,20 @@ export const WelcomeOverlay: React.FC<WelcomeOverlayProps> = ({
 }) => {
   const [stepIdx, setStepIdx] = useState(0);
   const [soundOn, setSoundOn] = useState(true);
+  const [lang, setLang] = useState<WelcomeLang>(() => {
+    try {
+      return window.localStorage.getItem(LANG_KEY) === 'hi-ur' ? 'hi-ur' : 'en';
+    } catch {
+      return 'en';
+    }
+  });
   const [settled, setSettled] = useState(false);
   const [awayPreview, setAwayPreview] = useState(false);
   const audioCtxRef = useRef<AudioContext | null>(null);
 
   const step = STEPS[stepIdx] || 'intro';
   const shortName = charName && charName.length <= 16 ? charName : 'ARIAL';
+  const canMinimize = canUseCallPip();
 
   useEffect(() => {
     if (!open) return;
@@ -67,9 +78,7 @@ export const WelcomeOverlay: React.FC<WelcomeOverlayProps> = ({
     setSettled(false);
     setAwayPreview(false);
     return () => {
-      try {
-        audioCtxRef.current?.close();
-      } catch {}
+      try { audioCtxRef.current?.close(); } catch {}
       audioCtxRef.current = null;
     };
   }, [open]);
@@ -77,7 +86,7 @@ export const WelcomeOverlay: React.FC<WelcomeOverlayProps> = ({
   useEffect(() => {
     if (!open) return;
     setSettled(false);
-    const t = window.setTimeout(() => setSettled(true), 650);
+    const t = window.setTimeout(() => setSettled(true), step === 'home' ? 900 : 650);
     if (step === 'screen') {
       const toggle = window.setInterval(() => setAwayPreview((v) => !v), 2400);
       return () => {
@@ -90,31 +99,74 @@ export const WelcomeOverlay: React.FC<WelcomeOverlayProps> = ({
   }, [open, step]);
 
   const copy = useMemo(() => {
+    if (lang === 'hi-ur') {
+      switch (step) {
+        case 'intro':
+          return {
+            title: 'ARIAL',
+            line: 'Aapka personal AI companion — seedha aapke PC se, aapki jeb mein.',
+            cta: 'Begin',
+          };
+        case 'home':
+          return {
+            title: `${shortName} aapke PC par hai`,
+            line: 'Aapka phone mic aur speaker ban jata hai.',
+            cta: 'Next',
+          };
+        case 'screen':
+          return {
+            title: 'Call par app khuli rakhein',
+            line: awayPreview ? 'App chhod di. Mic band hai.' : `App khuli hai. ${shortName} sun sakti hai.`,
+            cta: 'Next',
+          };
+        case 'buttons':
+          return {
+            title: 'Call chalti rakhein',
+            line: canMinimize
+              ? 'Floating window ke liye Minimize use karein, aur jeb ke liye Lock.'
+              : 'Jeb mein touches rokne ke liye Lock button dabain.',
+            cta: 'Next',
+          };
+        case 'ready':
+          return {
+            title: `${shortName} ko kabhi bhi call karein`,
+            line: pcOnline ? 'Bas PC par ARIAL khula rakhein.' : 'Pehle PC par ARIAL kholein, phir call karein.',
+            cta: 'Done',
+          };
+      }
+    }
+
     switch (step) {
       case 'intro':
-        return { title: 'ARIAL', line: 'Your personal AI companion, right in your pocket.' };
+        return { title: 'ARIAL', line: 'Your personal AI companion, right in your pocket.', cta: 'Begin' };
       case 'home':
         return {
           title: `${shortName} lives on your PC`,
           line: 'Your phone is the mic and speaker.',
+          cta: 'Next',
         };
       case 'screen':
         return {
           title: 'Keep the app open on a call',
           line: awayPreview ? 'You left the app. Mic is off.' : `App open. ${shortName} can hear you.`,
+          cta: 'Next',
         };
       case 'buttons':
         return {
           title: 'Keep the call going',
-          line: 'Use Pocket Lock so touches in your pocket are ignored.',
+          line: canMinimize
+            ? 'Minimize keeps a floating window open, or Lock for your pocket.'
+            : 'Use Pocket Lock so touches in your pocket are ignored.',
+          cta: 'Next',
         };
       case 'ready':
         return {
           title: `Call ${shortName} anytime`,
           line: pcOnline ? 'Just keep ARIAL open on your PC.' : 'Open ARIAL on your PC, then call.',
+          cta: 'Done',
         };
     }
-  }, [step, shortName, awayPreview, pcOnline]);
+  }, [step, shortName, awayPreview, pcOnline, canMinimize, lang]);
 
   if (!open) return null;
 
@@ -141,7 +193,10 @@ export const WelcomeOverlay: React.FC<WelcomeOverlayProps> = ({
 
   return (
     <div
-      className="welcome-root fixed inset-0 z-50 flex flex-col justify-between overflow-hidden px-6 pb-safe pt-safe text-white"
+      className="welcome-root fixed inset-0 z-[65] flex flex-col justify-between overflow-hidden px-6 pb-safe pt-safe text-white"
+      role="dialog"
+      aria-modal="true"
+      aria-label="How calls work"
       data-lit={step !== 'intro' ? 'true' : 'false'}
       style={{ '--welcome-light': step === 'intro' ? 0.35 : step === 'ready' ? 0.72 : 0.55 } as React.CSSProperties}
     >
@@ -172,6 +227,7 @@ export const WelcomeOverlay: React.FC<WelcomeOverlayProps> = ({
         <button
           type="button"
           onClick={() => setSoundOn((s) => !s)}
+          aria-pressed={soundOn}
           aria-label={soundOn ? 'Mute sound' : 'Sound on'}
           className="flex h-10 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3 text-[12px] text-white/70 transition-colors hover:bg-white/[0.08]"
         >
@@ -219,9 +275,17 @@ export const WelcomeOverlay: React.FC<WelcomeOverlayProps> = ({
             </div>
           )}
           {step === 'buttons' && (
-            <div className="absolute -bottom-2 flex items-center gap-1.5 rounded-full border border-j-cyan/30 bg-[#0a1218]/90 px-3.5 py-1 text-[11.5px] font-medium text-j-cyan shadow-lg backdrop-blur">
-              <LockIcon size={12} />
-              <span>Pocket lock ready</span>
+            <div className="pointer-events-none absolute -bottom-2 flex justify-center gap-3">
+              {canMinimize && (
+                <div className="flex items-center gap-1.5 rounded-full border border-white/15 bg-[#0a1218]/90 px-3 py-1 text-[11.5px] font-medium text-white/80 shadow-lg backdrop-blur">
+                  <PictureInPictureIcon size={12} />
+                  <span>Minimize</span>
+                </div>
+              )}
+              <div className="flex items-center gap-1.5 rounded-full border border-j-cyan/30 bg-[#0a1218]/90 px-3.5 py-1 text-[11.5px] font-medium text-j-cyan shadow-lg backdrop-blur">
+                <LockIcon size={12} />
+                <span>Lock</span>
+              </div>
             </div>
           )}
         </div>
@@ -254,8 +318,33 @@ export const WelcomeOverlay: React.FC<WelcomeOverlayProps> = ({
         )}
       </main>
 
-      {/* Bottom CTA & Step dots */}
-      <footer className="relative z-10 mx-auto flex w-full max-w-sm flex-col gap-3 pb-6">
+      {/* Bottom CTA & Language / Step dots */}
+      <footer className="relative z-10 mx-auto flex w-full max-w-[22rem] shrink-0 flex-col gap-3 pb-6">
+        {step === 'intro' && (
+          <div className="flex justify-center pb-1">
+            <div className="inline-flex rounded-full border border-white/10 bg-white/[0.04] p-0.5 text-[12px]">
+              {([
+                { id: 'en' as const, label: 'English' },
+                { id: 'hi-ur' as const, label: 'Hindi / Urdu' },
+              ]).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    setLang(opt.id);
+                    try { window.localStorage.setItem(LANG_KEY, opt.id); } catch {}
+                  }}
+                  className={`rounded-full px-3 py-1 font-medium transition-colors ${
+                    lang === opt.id ? 'bg-white/15 text-white' : 'text-white/50 hover:text-white/80'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
         <div className="flex justify-center gap-1.5 pb-1">
           {STEPS.map((s, idx) => (
             <span
@@ -294,7 +383,7 @@ export const WelcomeOverlay: React.FC<WelcomeOverlayProps> = ({
             <button
               type="button"
               onClick={() => onComplete('done')}
-              className={pcOnline ? 'welcome-next' : 'welcome-next'}
+              className="welcome-next"
               data-settled={pcOnline ? 'false' : 'true'}
             >
               {pcOnline ? 'Done' : 'Continue'}
@@ -304,10 +393,11 @@ export const WelcomeOverlay: React.FC<WelcomeOverlayProps> = ({
           <button
             type="button"
             onClick={advance}
+            data-welcome-next="true"
             className="welcome-next"
             data-settled={settled ? 'true' : 'false'}
           >
-            {step === 'intro' ? 'Begin' : 'Next'}
+            {copy.cta}
           </button>
         )}
       </footer>

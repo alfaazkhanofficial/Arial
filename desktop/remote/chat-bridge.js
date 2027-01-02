@@ -51,7 +51,7 @@ class RemoteChatBridge {
     return conv;
   }
 
-  appendMessage(conversationId, role, text) {
+  appendMessage(conversationId, role, text, meta = {}) {
     const chats = this._readChats();
     let conv = chats.find((c) => c.id === conversationId);
     if (!conv) {
@@ -59,7 +59,9 @@ class RemoteChatBridge {
       chats.unshift(conv);
     }
     if (!Array.isArray(conv.messages)) conv.messages = [];
-    conv.messages.push({ id: crypto.randomUUID(), role, text: String(text || ''), ts: Date.now() });
+    const msg = { id: crypto.randomUUID(), role, text: String(text || ''), ts: Date.now() };
+    if (meta && meta.spoken) msg.spoken = true;
+    conv.messages.push(msg);
     if (conv.messages.length === 1 && role === 'user') conv.title = String(text || 'New Chat').slice(0, 48);
     conv.updatedAt = Date.now();
     this._writeChats(chats);

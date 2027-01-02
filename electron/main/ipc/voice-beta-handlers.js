@@ -55,6 +55,9 @@ function registerVoiceBetaHandlers({ getVoiceBetaManager }) {
   ipcMain.handle('voice-beta:world-stop', withManager((mgr, args) => mgr.worldStop(args)));
   ipcMain.handle('voice-beta:soul-think', withManager((mgr, args) => (typeof mgr.soulThink === 'function' ? mgr.soulThink(args) : { ok: true, running: true }), { needsAccess: true }));
   ipcMain.handle('voice-beta:soul-stop', withManager((mgr, args) => (typeof mgr.soulStop === 'function' ? mgr.soulStop(args) : { ok: true, running: false })));
+  ipcMain.handle('voice-beta:compact', withManager((mgr) => (typeof mgr.compact === 'function' ? mgr.compact() : { ok: false, code: 'not_supported' }), { needsAccess: true }));
+  ipcMain.handle('voice-beta:context', withManager((mgr) => (typeof mgr.contextUsage === 'function' ? mgr.contextUsage() : { ok: false, code: 'not_supported' })));
+  ipcMain.handle('voice-beta:set-thinking', withManager((mgr, args) => (typeof mgr.setThinking === 'function' ? mgr.setThinking(args?.level) : { ok: false, code: 'not_supported' }), { needsAccess: true }));
 
   // Settings ki "Reminders" fehrist: Claude Code harness ki apni file, sirf PARHNA
   // (services/voice-reminders.js). Engine chal raha ho ya nahi — file disk par hai.

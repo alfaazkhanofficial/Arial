@@ -45,6 +45,19 @@ finished_wait_secs = 1.2
 # Sirf tab jab smart_turn = false.
 speech_timeout_secs = 0.6
 
+[hold]
+enabled = true
+no_words_secs = 1.0
+final_wait_secs = 2.5
+max_hold_secs = 3.0
+interrupt_words = 2
+near_end_secs = 2.0
+ack_words_max = 2
+insist_secs = 4.0
+false_alarm_limit = 3
+false_alarm_window_secs = 20.0
+spoken_every_secs = 0.2
+
 [voice]
 # Bolna: text -> awaaz. Teen raaste (user Settings mein chunta hai):
 #   Stonic Cloud            hamare gateway se Gemini 3.8 TTS — model wahin tay hota hai
@@ -80,6 +93,8 @@ chunk_min_chars = 220
 chunk_next_min_chars = 400
 # Tukra poora na bhi ho to itni der se zyada na roka jaye (dimagh sust ho to).
 chunk_max_hold_secs = 1.0
+start_cushion_secs = 1.0
+net_label = true
 
 [brain]
 # Sochne ke tokens bhi isi hadd mein ginte hain, is liye khuli rakhi hai (bill sirf istemal ka).
@@ -128,6 +143,8 @@ hold_after_ms = 1000
 aim_url = "https://openrouter.ai/api/v1"
 aim_model = "bytedance/ui-tars-1.5-7b"
 aim_timeout_secs = 20.0
+screens = "all"
+max_wide_looks = 3
 
 [floor]
 # Baat-cheet ka ehsaas (stonic_voice/floor.py) — sirf jab dimagh Claude (agent) ho.

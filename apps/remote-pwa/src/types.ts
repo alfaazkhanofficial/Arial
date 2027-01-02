@@ -81,6 +81,8 @@ export interface ChatMessage {
   text: string;
   attachmentNames?: string[];
   streaming?: boolean;
+  ts?: number;
+  spoken?: boolean;
 }
 
 export interface PendingAttachment {
@@ -93,6 +95,7 @@ export interface PendingAttachment {
   state: 'ready' | 'preparing' | 'uploading' | 'sent' | 'failed';
   progress: number;
   base64?: string;
+  error?: string;
 }
 
 export interface ConfirmRequest {
@@ -112,6 +115,14 @@ export interface CharacterItem {
   gender?: 'female' | 'male';
 }
 
+export interface RoutineRunItem {
+  id: string;
+  at: number;
+  status: 'done' | 'failed';
+  text: string;
+  error?: string | null;
+}
+
 export interface RoutineItem {
   id: string;
   name: string;
@@ -123,6 +134,8 @@ export interface RoutineItem {
   templateId?: string;
   lastRunAt?: number | null;
   lastError?: string | null;
+  runCount?: number;
+  runs?: RoutineRunItem[];
 }
 
 export interface UndoState {

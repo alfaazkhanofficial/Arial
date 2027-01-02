@@ -42,17 +42,18 @@ from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
     InputAudioRawFrame,
+    InterimTranscriptionFrame,
     LLMMessagesAppendFrame,
     LLMRunFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
+    TranscriptionFrame,
 )
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.observers.user_bot_latency_observer import UserBotLatencyObserver
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
-from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
@@ -78,12 +79,13 @@ from stonic_voice.config import (
     AUDIO_IN_SAMPLE_RATE,
     AUDIO_OUT_SAMPLE_RATE,
     ConfigError,
+    PeopleConfig,
     Settings,
     agent_home,
     agent_system_prompt,
-    agent_thinking,
     agent_tools,
     agent_workspace,
+    chat_thinking,
     claude_extra,
     claude_thinking,
     conversation_prompt,
@@ -97,6 +99,7 @@ from stonic_voice.config import (
 )
 from stonic_voice.ears import GateSettings, SeamlessGeminiSTTService
 from stonic_voice.floor import Floor
+from stonic_voice.hold import HoldTransport, HoldTurnStartStrategy, SpeechHold
 from stonic_voice.tts_gemini import ExpressiveSpeech, GeminiDirectedTTSService, KeySpeech, LiveSpeech, SpeechLanes
 from stonic_voice.turns import EMPTY_TURN_CUE, StonicTurnStopStrategy, PushToTalkStopStrategy
 
@@ -173,7 +176,7 @@ def agent_env(settings: Settings, home: str) -> dict[str, str]:
 
     New ki baat-cheet aur Classic ka kaam (work.py) — dono isi se: ek hi raasta, ek hi qaida.
     """
-    from stonic_voice.agent import base_env, cloud_env, gemini_env, key_env, openrouter_env
+    from stonic_voice.agent import base_env, cloud_env, compact_env, gemini_env, key_env, openrouter_env
 
     brain = settings.brain
     if settings.is_cloud:
@@ -190,7 +193,8 @@ def agent_env(settings: Settings, home: str) -> dict[str, str]:
         auth = gemini_env(gemini_relay.base_url(), ticket, brain.model)
     else:
         auth = key_env(settings.keys.anthropic)
-    return {**base_env(home), **auth}
+    window = settings.cloud.compact_window if settings.is_cloud else settings.gateway.compact_window
+    return {**base_env(home), **auth, **compact_env(window)}
 
 
 def build_agent_llm(settings: Settings, channel: AppChannel, bridge: ToolBridge | None, people: People | None = None) -> LLMService:
@@ -198,29 +202,25 @@ def build_agent_llm(settings: Settings, channel: AppChannel, bridge: ToolBridge 
     # Yahan import: SDK sirf isi raaste par chahiye, aur purane runtime (jis mein
     # SDK nahi) par baqi dimagh phir bhi chalte hain.
     try:
-        from stonic_voice.agent import AgentConfig, AppTool, saved_session
+        from stonic_voice.agent import AgentConfig, AppTool, catch_up_note, saved_session
         from stonic_voice.agent_service import ClaudeAgentLLMService
     except ImportError as error:
         raise ConfigError("runtime_missing", f"Agent ka engine is build mein nahi hai: {error}") from error
 
     brain = settings.brain
-    # Is chat ki notebook (Claude Code jaisi): disk par ho to wahin se — poori
-    # pichli baat, tools samet; prompt mein dobara nahi likhi jati. Na ho to isi
-    # naam se nayi, aur chat ki pichli baat (agar ho) prompt mein. Resume phir bhi
-    # nakaam ho to agent.py nayi notebook isi "fresh" prompt se kholta hai.
     home = agent_home()
     session = settings.agent.session
     resume = bool(session) and saved_session(home, session)
+    caught = settings.agent.catch_up
+    note = catch_up_note(caught, settings.catch_up_chars) if (not resume and caught is not None and settings.catch_up_chars > 0) else None
     config = AgentConfig(
         model=brain.model,
         system_prompt=agent_system_prompt(settings, with_history=not resume),
         env=agent_env(settings, home),
         cwd=agent_workspace(),
         effort=brain.thinking,
-        thinking=agent_thinking(brain.model, brain.thinking),
-        # Reminders / waqt par kaam: Claude Code ke apne CronCreate / CronList / CronDelete
-        # (schedules.py). Sirf yahan — Classic ki desk chand minute baad band ho jati hai,
-        # wahan reminder bajne tak dimagh zinda hi nahi rehta.
+        thinking=chat_thinking(brain.model, brain.thinking),
+        # Reminders / waqt par kaam: Claude Code ke apne CronCreate / CronList / CronDelete (schedules.py).
         builtin_tools=[*settings.agent_limits.tools, *(name for name in schedules.SCHEDULE_TOOLS if name not in settings.agent_limits.tools)],
         app_tools=[AppTool(name=tool.name, description=tool.description, schema=tool.schema) for tool in agent_tools(settings)],
         max_turns=settings.agent_limits.max_steps,
@@ -235,11 +235,18 @@ def build_agent_llm(settings: Settings, channel: AppChannel, bridge: ToolBridge 
         # User ki skills (app ka Skills card): Claude Code ka plugin + Skill tool.
         skills_plugin=settings.skills.plugin if settings.skills.on else "",
         skills=settings.skills.qualified,
+        voice_gender=settings.character.gender,
+        voice_script=settings.voice.script,
+        catch_up=note,
+        catch_up_through=caught.through if (note is not None and caught is not None) else 0.0,
     )
     # Baat-cheet ka ehsaas (floor.py): "ye baat mujh se hai?" + khamoshi mein apna moqa.
     floor = Floor(settings.floor_limits) if settings.uses_floor else None
+    resolved_people = people if people is not None else (
+        People(settings.people, names=["ARIAL", "stonic", settings.character.name]) if settings.uses_people else None
+    )
     return ClaudeAgentLLMService(
-        config=config, channel=channel, bridge=bridge, screen=build_screen(settings), floor=floor, people=people, parent_pid=parent_pid(),
+        config=config, channel=channel, bridge=bridge, screen=build_screen(settings), floor=floor, people=resolved_people, parent_pid=parent_pid(),
     )
 
 
@@ -415,7 +422,11 @@ def build_speaker(
     return ExpressiveSpeech(key=KeySpeech(lanes=lanes, voice=settings.voice_name), make_standard=standard, notify=notify)
 
 
-def build_tts(settings: Settings, notify: Callable[[dict[str, Any]], Awaitable[Any]] | None = None) -> GeminiDirectedTTSService:
+def build_tts(
+    settings: Settings,
+    notify: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
+    hold: SpeechHold | None = None,
+) -> GeminiDirectedTTSService:
     # Dimagh ki likhi ada ki hidayat ("[soft, slow]", "[sigh]") yahan awaaz tak
     # pohnchti hai — tts_gemini.py.
     voice = settings.voice
@@ -425,6 +436,9 @@ def build_tts(settings: Settings, notify: Callable[[dict[str, Any]], Awaitable[A
         chunk_min_chars=voice.chunk_min_chars,
         chunk_next_min_chars=voice.chunk_next_min_chars,
         chunk_max_hold_secs=voice.chunk_max_hold_secs,
+        start_cushion_secs=voice.start_cushion_secs,
+        net_notify=notify if voice.net_label else None,
+        hold=hold,
         # Pipecat itni der awaaz ka intezar karta hai; us ke baad line ko "awaaz
         # nahi aayi" maan kar ghalti bhejta hai (default 3 s). Thande connection
         # par pehli awaaz 3 s se upar ja sakti hai (naapa hua: Cloud par 2.4 s +
@@ -435,7 +449,7 @@ def build_tts(settings: Settings, notify: Callable[[dict[str, Any]], Awaitable[A
     )
 
 
-def build_user_params(settings: Settings) -> LLMUserAggregatorParams:
+def build_user_params(settings: Settings, hold: SpeechHold | None = None) -> LLMUserAggregatorParams:
     """"User chup ho gaya?" ka poora nizaam."""
     turn = settings.turn
     vad = SileroVADAnalyzer(
@@ -474,7 +488,10 @@ def build_user_params(settings: Settings) -> LLMUserAggregatorParams:
     # har nayi baari Stonic ko kaat-ti hai. Asal log (21 Oct 2026): jumla poora hote
     # hi ek bhatka interim aaya, nayi baari bani (0 huroof), dimagh kata, aur Stonic
     # ~70 s chup raha. Pakka jumla hamesha lafz laata hai; kaccha shor bhi ho sakta hai.
-    start_strategies = [VADUserTurnStartStrategy(), TranscriptionUserTurnStartStrategy(use_interim=False)]
+    if hold is not None and settings.hold.enabled:
+        start_strategies = [HoldTurnStartStrategy(hold=hold)]
+    else:
+        start_strategies = [VADUserTurnStartStrategy(), TranscriptionUserTurnStartStrategy(use_interim=False)]
     # Khali baari (khansi / shor ne Stonic ko kaata, koi lafz nahi): agent wala dimagh
     # turns.EMPTY_TURN_CUE pehchan kar user ki aakhri baat ka jawab dobara deta hai
     # (agent_service.py). Baqi dimagh Pipecat ka apna paigham parhte hain (default).
@@ -520,30 +537,6 @@ class SessionState:
 
 _sessions: dict[int, SessionState] = {}
 _next_id = 0
-_latest_people_payload: dict[str, Any] = {}
-_active_people: list[People] = []
-
-
-def set_people(payload: dict[str, Any]) -> None:
-    """Update enrolled Voice ID profiles for active and upcoming sessions."""
-    global _latest_people_payload
-    _latest_people_payload = dict(payload or {})
-    for p in list(_active_people):
-        p.update(_latest_people_payload)
-
-
-class _PeopleTap(FrameProcessor):
-    """Taps raw microphone audio frames for Voice ID verification."""
-
-    def __init__(self, people: People) -> None:
-        super().__init__()
-        self._people = people
-
-    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
-        await super().process_frame(frame, direction)
-        if isinstance(frame, InputAudioRawFrame):
-            self._people.feed_pcm(frame.audio, frame.sample_rate)
-        await self.push_frame(frame, direction)
 
 
 def active_sessions() -> list[SessionState]:
@@ -553,6 +546,41 @@ def active_sessions() -> list[SessionState]:
 def resolve_tool(call_id: str, payload: dict[str, Any]) -> bool:
     """App ke tool ka natija us session ko do jo us ka intezar kar rahi hai."""
     return any(state.bridge is not None and state.bridge.resolve(call_id, payload) for state in active_sessions())
+
+
+async def compact_now() -> bool:
+    for state in active_sessions():
+        brain = getattr(state.llm, "brain", None)
+        if brain is not None:
+            return await brain.compact_now()
+    return False
+
+
+async def set_thinking(level: str) -> bool:
+    done = False
+    for state in active_sessions():
+        brain = getattr(state.llm, "brain", None)
+        if brain is not None and await brain.set_effort(level):
+            done = True
+    return done
+
+
+def set_people(people: PeopleConfig) -> bool:
+    done = False
+    for state in active_sessions():
+        running = getattr(state.llm, "people", None)
+        if running is not None:
+            running.update(people)
+            done = True
+    return done
+
+
+async def context_usage() -> dict[str, Any] | None:
+    for state in active_sessions():
+        brain = getattr(state.llm, "brain", None)
+        if brain is not None:
+            return await brain.context_usage()
+    return None
 
 
 async def interrupt_work() -> bool:
@@ -726,6 +754,47 @@ class _StartTimeline(BaseObserver):
         )
 
 
+class _EarlyWords(BaseObserver):
+    """Feeds interim & final STT transcripts into ClaudeAgentLLMService.hear for early recall."""
+
+    def __init__(self, stt: Any, hear: Callable[..., None]) -> None:
+        super().__init__()
+        self._stt = stt
+        self._hear = hear
+
+    async def on_push_frame(self, data: FramePushed) -> None:
+        frame = data.frame
+        if data.source is not self._stt or not isinstance(frame, (InterimTranscriptionFrame, TranscriptionFrame)):
+            return
+        self._hear(str(frame.text or ""), final=isinstance(frame, TranscriptionFrame))
+
+
+class _Voices(BaseObserver):
+    """Taps raw microphone audio frames for Voice ID (People)."""
+
+    def __init__(self, mic: Any, people: People) -> None:
+        super().__init__()
+        self._mic = mic
+        self._people = people
+
+    async def on_push_frame(self, data: FramePushed) -> None:
+        frame = data.frame
+        if data.source is self._mic and isinstance(frame, InputAudioRawFrame):
+            self._people.audio(frame.audio, frame.sample_rate)
+
+
+async def _heartbeat(worker: PipelineWorker, stt: Any) -> None:
+    audio_age = getattr(stt, "audio_age", None)
+    while True:
+        await asyncio.sleep(5.0)
+        data: dict[str, Any] = {"type": "stonic-alive"}
+        if callable(audio_age):
+            age = audio_age()
+            if age is not None:
+                data["audio"] = round(age, 1)
+        await worker.queue_frame(RTVIServerMessageFrame(data=data))
+
+
 async def run_session(connection: SmallWebRTCConnection) -> None:
     """Ek app connection = ek session."""
     global _next_id
@@ -746,14 +815,17 @@ async def run_session(connection: SmallWebRTCConnection) -> None:
     _sessions[state.id] = state
     logger.info(f"Voice session {state.id} shuru (config ke {_since(state.config_mono)} baad) — {settings.public()}")
     watch: asyncio.Task[None] | None = None
+    beat: asyncio.Task[None] | None = None
 
     try:
-        transport = SmallWebRTCTransport(
-            webrtc_connection=connection,
-            params=TransportParams(audio_in_enabled=True, audio_out_enabled=True),
-        )
         # Engine → app ka raasta (tool ke hukm aur "abhi kya ho raha hai" ki khabrein).
         channel = AppChannel()
+        hold = SpeechHold(settings.hold, notify=channel.send)
+        transport = HoldTransport(
+            webrtc_connection=connection,
+            params=TransportParams(audio_in_enabled=True, audio_out_enabled=True),
+            hold=hold,
+        )
         if settings.uses_agent and settings.agent.tools:
             state.bridge = ToolBridge(channel, timeout_secs=settings.agent_limits.tool_timeout_secs)
         # Bhaari imports aur models event loop ke BAHAR: is waqt app ka WebRTC jud
@@ -761,11 +833,12 @@ async def run_session(connection: SmallWebRTCConnection) -> None:
         # (upar "Pipecat ka race"). Imports aam taur par boot ke baad ka warm thread
         # pehle hi kar chuka hota hai; VAD / Smart Turn ke models har session naye (~0.5 s).
         await asyncio.to_thread(preload_agent)
-        user_params = await asyncio.to_thread(build_user_params, settings)
-        session_people = People(_latest_people_payload)
-        _active_people.append(session_people)
-        llm = build_llm(settings, channel, state.bridge, people=session_people)
+        user_params = await asyncio.to_thread(build_user_params, settings, hold)
+        llm = build_llm(settings, channel, state.bridge)
         state.llm = llm
+        brain = getattr(llm, "brain", None)
+        if brain is not None:
+            hold.thinking = lambda: bool(brain.working and not brain.doing_work)
 
         if settings.clip_ears:
             # Push-to-talk: har baari ki clip ek dafa (clip_ears.py). Line nahi, is liye
@@ -773,7 +846,7 @@ async def run_session(connection: SmallWebRTCConnection) -> None:
             stt = build_clip_stt(settings, turn_listener=ptt_stop_strategy(user_params), notify=channel.send)
         else:
             stt = build_stt(settings)
-        tts = build_tts(settings, notify=channel.send)
+        tts = build_tts(settings, notify=channel.send, hold=hold)
 
         context = LLMContext()
         aggregators = LLMContextAggregatorPair(context, user_params=user_params)
@@ -784,9 +857,20 @@ async def run_session(connection: SmallWebRTCConnection) -> None:
         if watch_context is not None:
             watch_context(context)
 
-        processors = [transport.input(), _PeopleTap(session_people), stt, aggregators.user(), llm, tts, transport.output(), aggregators.assistant()]
+        processors = [transport.input(), stt, aggregators.user(), llm, tts, transport.output(), aggregators.assistant()]
+        people = getattr(llm, "people", None)
+        aside = getattr(llm, "aside", None)
+        if people is not None and callable(aside):
+            hold.people = people
+            hold.on_aside = aside
 
         latency = UserBotLatencyObserver()
+        observers: list[BaseObserver] = [latency, _StartTimeline(state)]
+        hear = getattr(llm, "hear", None)
+        if callable(hear):
+            observers.append(_EarlyWords(stt, hear))
+        if people is not None:
+            observers.append(_Voices(transport.input(), people))
 
         worker = PipelineWorker(
             Pipeline(processors),
@@ -796,7 +880,7 @@ async def run_session(connection: SmallWebRTCConnection) -> None:
                 enable_metrics=True,
                 enable_usage_metrics=True,
             ),
-            observers=[latency, _StartTimeline(state)],
+            observers=observers,
             # Lab mein khamoshi par session band nahi hoti thi (test ke dauran
             # banda minton chup rehta hai). Yahan hoti hai: bhooli hui session
             # ka mic aur connection ghanton khula na rahe (settings.toml mein
@@ -851,6 +935,9 @@ async def run_session(connection: SmallWebRTCConnection) -> None:
             start_brain = getattr(llm, "start_brain", None)
             if start_brain is not None:
                 start_brain()
+            nonlocal beat
+            if beat is None and not settings.clip_ears:
+                beat = asyncio.get_running_loop().create_task(_heartbeat(worker, stt), name="stonic-heartbeat")
             # Awareness ne baat-cheet kholi ho (`agent.greet` false) to salaam nahi —
             # Stonic ki pehli baat wohi jo wo kehna chahta tha.
             if settings.session.greeting and settings.agent.greet:
@@ -874,6 +961,8 @@ async def run_session(connection: SmallWebRTCConnection) -> None:
     finally:
         if watch is not None:
             watch.cancel()
+        if beat is not None:
+            beat.cancel()
         if state.bridge is not None:
             state.bridge.close()
         # Dimagh ka process kabhi bina maalik na rahe: pipeline ka band hona dimagh
@@ -886,8 +975,6 @@ async def run_session(connection: SmallWebRTCConnection) -> None:
             except Exception as error:  # noqa: BLE001
                 logger.debug(f"Dimagh band karte hue: {error}")
         _sessions.pop(state.id, None)
-        if "session_people" in locals() and session_people in _active_people:
-            _active_people.remove(session_people)
         logger.info(
             f"Voice session {state.id} band — {state.turns} jawab, "
             f"aakhri {state.last_latency_ms} ms, {round(time.time() - state.started_at)} s"

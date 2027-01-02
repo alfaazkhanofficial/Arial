@@ -41,6 +41,18 @@ const official = require('./official');
 
 const { INDEX_FILE, VIRTUAL_ROOT, memoryTool: T } = official;
 
+const IMAGE_FILE = /\.(jpe?g|png|webp|gif|bmp|heic)$/i;
+const SAFE_PHOTO_IMAGE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,150}\.(jpe?g|png|webp)$/i;
+const PHOTO_FOLDER = 'photo-memory';
+const PHOTO_WRITE_GUARD_ERROR = 'Error: pictures in memory are saved by ARIAL itself (remember_photo). Write the story in the photo\'s .md note instead.';
+
+function noteImageName(rawOrParsed) {
+  const parsed = typeof rawOrParsed === 'string' ? parseNote(rawOrParsed) : rawOrParsed;
+  if (!parsed || typeof parsed !== 'object') return '';
+  const img = String(parsed.metadata?.image || parsed.fields?.image || '').trim();
+  return SAFE_PHOTO_IMAGE.test(img) ? img : '';
+}
+
 const LIMITS = Object.freeze({
   /** Ek file ki hadd (docs: "cap how large a file can grow"). IPC 64 KB tak hi laata hai. */
   fileChars: 60_000,
@@ -516,6 +528,13 @@ class FileMemory extends EventEmitter {
     return target;
   }
 
+  /** Text notes sirf — photo binaries par AI ko likhne se rokta hai. */
+  _textTarget(pathArg) {
+    const target = this._fileTarget(pathArg);
+    if (IMAGE_FILE.test(target.abs)) throw new MemoryError(PHOTO_WRITE_GUARD_ERROR);
+    return target;
+  }
+
   _checkSize(text, virtual) {
     if (text.length > LIMITS.fileChars) {
       throw new MemoryError(`Error: ${virtual} would be ${text.length} characters; the limit is ${LIMITS.fileChars}. Keep each memory to one fact and move detail into separate files.`);
@@ -540,7 +559,7 @@ class FileMemory extends EventEmitter {
   }
 
   _create(args, ctx) {
-    const target = this._fileTarget(args.path);
+    const target = this._textTarget(args.path);
     if (fs.existsSync(target.abs)) throw new MemoryError(T.exists(target.virtual));
     const text = typeof args.file_text === 'string' ? args.file_text : (typeof args.text === 'string' ? args.text : '');
     this._checkSize(text, target.virtual);
@@ -555,7 +574,7 @@ class FileMemory extends EventEmitter {
   }
 
   _write(args, ctx) {
-    const target = this._fileTarget(args.path);
+    const target = this._textTarget(args.path);
     if (!fs.existsSync(target.abs)) {
       return this._create(args, ctx);
     }
@@ -584,7 +603,7 @@ class FileMemory extends EventEmitter {
   }
 
   _str_replace(args, ctx) {
-    const target = this._fileTarget(args.path);
+    const target = this._textTarget(args.path);
     const content = this._readExisting(target, T.fileMissing);
     const oldStr = typeof args.old_str === 'string' ? args.old_str : '';
     const newStr = typeof args.new_str === 'string' ? args.new_str : '';
@@ -608,7 +627,7 @@ class FileMemory extends EventEmitter {
   }
 
   _insert(args, ctx) {
-    const target = this._fileTarget(args.path);
+    const target = this._textTarget(args.path);
     const content = this._readExisting(target, T.pathMissing);
     const lines = content.split('\n');
     if (lines[lines.length - 1] === '') lines.pop();
@@ -639,6 +658,7 @@ class FileMemory extends EventEmitter {
     const to = this.resolve(args.new_path);
     if (from.isRoot) throw new MemoryError(T.cannotRenameRoot);
     if (to.isRoot) throw new MemoryError(T.destinationExists(to.virtual));
+    if (IMAGE_FILE.test(from.abs) || IMAGE_FILE.test(to.abs)) throw new MemoryError(PHOTO_WRITE_GUARD_ERROR);
     if (!this._stat(from.abs)) throw new MemoryError(T.pathMissing(from.virtual));
     if (this._stat(to.abs)) throw new MemoryError(T.destinationExists(to.virtual));
     fs.mkdirSync(path.dirname(to.abs), { recursive: true });
@@ -869,10 +889,14 @@ module.exports = {
   FileMemory,
   MemoryError,
   parseNote,
+  noteImageName,
   writeAtomic,
   globToRegExp,
   LIMITS,
   INDEX_FILE,
   VIRTUAL_ROOT,
   COMMANDS,
+  IMAGE_FILE,
+  PHOTO_FOLDER,
+  PHOTO_WRITE_GUARD_ERROR,
 };

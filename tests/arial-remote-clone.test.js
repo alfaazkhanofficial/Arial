@@ -282,3 +282,30 @@ test('PC Task Execution & MIME Normalization: shell runner, ComputerManager Gemi
     fs.rmSync(tmp2, { recursive: true, force: true });
   }
 });
+
+test('Remote PWA Parity: routine run history, spoken chat flag, and built PWA artifacts', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'arial-pwa-parity-'));
+  try {
+    const store = new RemoteRoutinesStore({ filePath: path.join(tmp, 'routines.json') });
+    store.save({ id: 'r1', name: 'Morning Brief', prompt: 'Summarize day', schedule: 'daily', runTime: '09:00', weekday: 1, status: 'active' });
+    store.recordRun('r1', { status: 'done', text: 'All clear today.' });
+    // Updating routine config should preserve recorded run history
+    store.save({ id: 'r1', name: 'Morning Brief', prompt: 'Summarize day + weather', schedule: 'daily', runTime: '08:30', weekday: 1, status: 'active' });
+    const [r1] = store.list();
+    assert.equal(r1.runCount, 1);
+    assert.equal(r1.runs.length, 1);
+    assert.equal(r1.runs[0].text, 'All clear today.');
+
+    const { RemoteChatBridge } = require('../desktop/remote/chat-bridge');
+    const chat = new RemoteChatBridge({ chatsPath: path.join(tmp, 'chats.json') });
+    const conv = chat.appendMessage('c-voice', 'user', 'Hello', { spoken: true });
+    assert.equal(conv.messages[0].spoken, true);
+
+    const swSrc = fs.readFileSync(path.resolve('apps/remote-pwa/dist/sw.js'), 'utf8');
+    assert.match(swSrc, /SKIP_WAITING/);
+    assert.match(swSrc, /reach=1/);
+    assert.equal(fs.existsSync(path.resolve('apps/remote-pwa/dist/index.html')), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

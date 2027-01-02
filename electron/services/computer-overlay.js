@@ -36,6 +36,21 @@ const LEAVE_MS = 450;             // is se itna pehle exit animation shuru
 const IDLE_MS = 15 * 60 * 1000;
 const HISTORY_MAX = 40;          // itne steps HUD ke details panel ke liye yaad rakho
 
+function cleanArea(value) {
+  if (!Array.isArray(value) || value.length !== 4) return null;
+  const nums = [];
+  for (const raw of value) {
+    if (raw === null || raw === '' || typeof raw === 'boolean') return null;
+    const n = Math.trunc(Number(raw));
+    if (!Number.isFinite(n)) return null;
+    nums.push(n);
+  }
+  const [left, top, width, height] = nums;
+  if (width < 200 || height < 200 || width > 20000 || height > 20000) return null;
+  if (Math.abs(left) > 50000 || Math.abs(top) > 50000) return null;
+  return [left, top, width, height];
+}
+
 class ComputerOverlay {
   /**
    * @param {{ onStop?: (taskId: string) => void, spawnProcess?: Function, runtime?: object }} opts
@@ -82,6 +97,13 @@ class ComputerOverlay {
         if (s.phase === 'idle' || (ev.id && s.id && ev.id !== s.id)) return;
         this.state = { ...s, phase: 'running', id: ev.id || s.id, maxSteps: ev.max_steps ?? s.maxSteps };
         break;
+      case 'screen_area': {
+        if (s.phase === 'idle' || (ev.id && s.id && ev.id !== s.id)) return;
+        const area = cleanArea(ev.area);
+        if (!area || (s.area && s.area.join(',') === area.join(','))) return;
+        this.state = { ...s, area };
+        break;
+      }
       case 'step':
         if (s.phase === 'idle' || (ev.id && s.id && ev.id !== s.id)) return;
         this.state = {
@@ -123,18 +145,26 @@ class ComputerOverlay {
 
   _ensureProcess() {
     if (this.child) return;
-    const python = this._runtime.resolvePython();
-    const runner = this._runtime.resolveRunnerScript();
-    if (!python || !runner) {
+    const launch = typeof this._runtime.resolveLaunch === 'function' ? this._runtime.resolveLaunch() : null;
+    const python = launch ? launch.python : this._runtime.resolvePython?.();
+    const script = typeof this._runtime.resolveOverlayScript === 'function'
+      ? this._runtime.resolveOverlayScript()
+      : (() => {
+          const runner = this._runtime.resolveRunnerScript?.();
+          return runner ? path.join(path.dirname(runner), 'overlay_hud.py') : null;
+        })();
+    if (!python || !script) {
       if (!this._warned) { this._warned = true; console.warn('[Overlay] Python runtime nahi mila — overlay ke baghair chal rahe hain.'); }
       return;
     }
-    const script = path.join(path.dirname(runner), 'overlay_hud.py');
+    const baseEnv = { ...process.env };
+    delete baseEnv.__PYVENV_LAUNCHER__;
+    if (launch?.env) Object.assign(baseEnv, launch.env);
     let child;
     try {
       child = this._spawn(python, [script], {
         cwd: path.dirname(script),
-        env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' },
+        env: { ...baseEnv, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' },
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
@@ -247,7 +277,13 @@ class ComputerOverlay {
   }
 
   _killTree(pid, sync) {
-    try { this._runtime.killProcessTree?.(pid, { sync }); } catch { /* ja chuka */ }
+    try {
+      if (typeof this._runtime.killProcessTree === 'function') {
+        this._runtime.killProcessTree(pid, { sync });
+      } else {
+        require('./python-runtime').killProcessTree(pid, { sync });
+      }
+    } catch { /* ja chuka */ }
   }
 
   /** App band ho rahi hai. */

@@ -44,7 +44,7 @@ const PROBE_COHERENCE_MIN = 0.45;
 const TEMPLATE_COHERENCE_MIN = 0.3;
 
 const PIN_LENGTH = 6;
-const WEAK_PINS = new Set();
+const WEAK_PINS = new Set(['123456', '654321', '123123', '112233', '121212']);
 
 // 5 muft koshishein, phir har nakaami par barhta hua intezaar.
 const MAX_FREE_ATTEMPTS = 5;
@@ -147,7 +147,11 @@ function prepareTemplates(raw) {
 // ── PIN ─────────────────────────────────────────────────────────────────────
 
 function isValidPin(pin) {
-  return /^\d{4,8}$/.test(String(pin || '').trim());
+  if (typeof pin !== 'string') return false;
+  const s = pin.trim();
+  if (!new RegExp(`^\\d{${PIN_LENGTH}}$`).test(s)) return false;
+  if (/^(\d)\1+$/.test(s)) return false;
+  return !WEAK_PINS.has(s);
 }
 
 function hashPin(pin, saltHex) {

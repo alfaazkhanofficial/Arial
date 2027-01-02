@@ -130,6 +130,8 @@ NUDGE_AFTER_SECS = 1.0
 STALL_AFTER_SECS = 2.5
 # Atki line ki wajah se nayi line itni der mein ek hi dafa (shor par bar bar line na khule).
 STALL_COOLDOWN_SECS = 30.0
+# Mic itni der bilkul khamosh / band ho (koi tukra nahi aaya) to Google ki line nap par (kharcha sifar).
+NAP_AFTER_SECS = 10.0
 TICK_SECS = 0.2
 
 
@@ -260,6 +262,7 @@ class SeamlessGeminiSTTService(GeminiSTTService):
         self.nudge_after_secs = NUDGE_AFTER_SECS
         self.stall_after_secs = STALL_AFTER_SECS
         self.stall_cooldown_secs = STALL_COOLDOWN_SECS
+        self.nap_after_secs = NAP_AFTER_SECS
         self.tick_secs = TICK_SECS
 
         self._line: _Line | None = None
@@ -283,6 +286,8 @@ class SeamlessGeminiSTTService(GeminiSTTService):
         self._closing = False
         # Atki line ki wajah se aakhri nayi line kab kholi.
         self._stall_recovered_at = float("-inf")
+        self._last_audio_at = 0.0
+        self._napping = False
 
         # Awaaz ki yaad-dasht: [pohnchne ka waqt, PCM, Google ke liye thi?]. Dobara
         # sirf wohi jati hai jo gate ne Google ke liye chuni thi (khamoshi nahi).
@@ -295,7 +300,7 @@ class SeamlessGeminiSTTService(GeminiSTTService):
         self._speech_level = 0.0
 
         self.stats: dict[str, float] = {
-            "lines": 0, "switches": 0, "recoveries": 0, "replayed_secs": 0.0, "nudges": 0, "stalls": 0,
+            "lines": 0, "switches": 0, "recoveries": 0, "replayed_secs": 0.0, "nudges": 0, "stalls": 0, "naps": 0,
             # Kharche ki ginti: mic se kitni awaaz aayi, Google ko kitni gayi (dobara bheji + ping samet).
             "heard_secs": 0.0, "sent_secs": 0.0, "gate_opens": 0,
         }
@@ -307,7 +312,8 @@ class SeamlessGeminiSTTService(GeminiSTTService):
         if self._line is not None or self._supervisor is not None:
             return
         self._closing = False
-        self._quiet_since = self._now()
+        self._napping = False
+        self._quiet_since = self._last_audio_at = self._now()
         await self._prepare_gate()
         line = await self._open_line()
         self._activate(line)
@@ -325,7 +331,8 @@ class SeamlessGeminiSTTService(GeminiSTTService):
         if helpers:
             await asyncio.wait(helpers, timeout=2.0)
         lines = [line for line in (self._line, self._standby, *self._retiring) if line is not None]
-        had_line = self._line is not None
+        had_line = self._line is not None or self._napping
+        self._napping = False
         self._line = self._standby = None
         self._session = None
         self._retiring.clear()
@@ -373,9 +380,14 @@ class SeamlessGeminiSTTService(GeminiSTTService):
 
     async def _send_audio(self, audio: bytes) -> None:
         now = self._now()
+        self._last_audio_at = now
         self.stats["heard_secs"] += self._secs(audio)
         wanted = self._wanted(audio)
         entry = self._remember(now, audio, wanted)
+        if self._napping and not self._closing:
+            self._napping = False
+            logger.info("Kaan: mic ki awaaz wapas — nayi line khul rahi hai (tab tak ki awaaz yaad-dasht se jayegi)")
+            self._start_recovery(now)
         gap = self._is_gap(_rms(audio))
         if self._split_due is not None and (gap or now >= self._split_due):
             standby = self._standby
@@ -746,6 +758,9 @@ class SeamlessGeminiSTTService(GeminiSTTService):
             return
         if self._recovering is not None and not self._recovering.done():
             return
+        if self._nap_due(line, now):
+            await self._nap(line, now)
+            return
         if await self._watch_unfinished(line, now):
             return  # line atki thi: nayi line jur rahi hai
         age = now - line.opened_at
@@ -833,6 +848,54 @@ class SeamlessGeminiSTTService(GeminiSTTService):
         )
         await self._line_lost(line, "jumla poora nahi likha gaya (line atki)")
         return True
+
+    def audio_age(self) -> float | None:
+        if self._supervisor is None:
+            return None
+        return max(0.0, self._now() - self._last_audio_at)
+
+    def napping(self) -> bool:
+        return self._napping
+
+    def _mic_off(self, now: float) -> bool:
+        return self.nap_after_secs > 0 and now - self._last_audio_at >= self.nap_after_secs
+
+    def _nap_due(self, line: _Line, now: float) -> bool:
+        if not self._mic_off(now):
+            return False
+        return not (line.open_text and now - line.last_output_at < self.final_wait_secs)
+
+    def _enter_nap(self, now: float) -> None:
+        self._line = None
+        self._session = None
+        self._napping = True
+        self._speaking = False
+        self._quiet_since = now
+        self._gate_open = False
+        self._pause_due = False
+        self._split_due = None
+        self._rotate_requested = False
+        standby, self._standby = self._standby, None
+        if standby is not None:
+            self._close_later(standby)
+
+    async def _nap(self, line: _Line, now: float) -> None:
+        async with self._lock:
+            if self._line is not line or line.dead:
+                return
+            self._enter_nap(now)
+            line.retired_at = now
+            line.keep_finals = line.open_text
+            self._retiring.append(line)
+            try:
+                await line.session.send_realtime_input(audio_stream_end=True)
+            except Exception:  # noqa: BLE001
+                pass
+        self.stats["naps"] += 1
+        logger.info(
+            f"Kaan: {now - self._last_audio_at:.0f} s se mic ki koi awaaz nahi (mute) — "
+            f"Google ki line #{line.number} band, kharcha sifar; awaaz aate hi nayi line"
+        )
 
     def _quiet(self, line: _Line, now: float) -> bool:
         if self._speaking or now - self._quiet_since < self.quiet_secs:

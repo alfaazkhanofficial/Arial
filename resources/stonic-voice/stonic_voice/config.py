@@ -45,6 +45,7 @@ from typing import Any
 
 from stonic_voice import life as life_module
 from stonic_voice.floor import FloorLimits
+from stonic_voice.people import PeopleConfig, parse_people
 
 ROOT = Path(__file__).resolve().parent.parent
 SETTINGS_FILE = Path(os.environ.get("STONIC_VOICE_SETTINGS") or ROOT / "settings.toml")
@@ -87,6 +88,10 @@ MAX_AWARENESS_CHARS = 8000
 MAX_HISTORY_TURNS = 40
 MAX_HISTORY_TURN_CHARS = 1500
 MAX_HISTORY_CHARS = 12_000
+MAX_CATCH_UP_LINES = 400
+MAX_CATCH_UP_SUMMARY_CHARS = 12000
+CATCH_UP_MIN_CHARS = 1000
+CATCH_UP_MAX_CHARS = 200000
 # User ki skills (app ka Skills card): Claude Code ke official plugin raaste se.
 MAX_SKILLS = 200
 MAX_SKILLS_PLUGIN_CHARS = 1024
@@ -98,6 +103,11 @@ _SKILLS_VERSION = re.compile(r"[A-Za-z0-9_-]{1,80}")
 _TOOL_NAME = re.compile(r"[a-z][a-z0-9_]{1,48}")
 _CHARACTER_ID = re.compile(r"[a-z0-9_-]{1,64}")
 _MODEL_ID = re.compile(r"[A-Za-z0-9._:/@-]+")
+_LANGUAGE_CODE = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,4}){0,2}")
+LANGUAGE_SCRIPTS = ("roman", "native", "latin")
+MAX_LANGUAGE_CODES = 3
+MARKER_PREFIX = "@@STONIC:"
+MARKER_ROOM = 6
 # SDK ka session id: UUID hi (Claude Code `--session-id` / `--resume` yehi maangta hai).
 _SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
@@ -146,6 +156,21 @@ class Turn:
 
 
 @dataclass
+class Hold:
+    enabled: bool = True
+    no_words_secs: float = 1.0
+    final_wait_secs: float = 2.5
+    max_hold_secs: float = 3.0
+    interrupt_words: int = 2
+    near_end_secs: float = 2.0
+    ack_words_max: int = 2
+    insist_secs: float = 4.0
+    false_alarm_limit: int = 3
+    false_alarm_window_secs: float = 20.0
+    spoken_every_secs: float = 0.2
+
+
+@dataclass
 class Voice:
     model: str = "gemini-3.8-flash-tts"
     live_model: str = "gemini-3.8-live"
@@ -156,6 +181,8 @@ class Voice:
     chunk_min_chars: int = 220
     chunk_next_min_chars: int = 400
     chunk_max_hold_secs: float = 1.0
+    start_cushion_secs: float = 1.0
+    net_label: bool = True
 
 
 @dataclass
@@ -204,6 +231,8 @@ class ScreenLimits:
     aim_url: str = "https://openrouter.ai/api/v1"
     aim_model: str = "bytedance/ui-tars-1.5-7b"
     aim_timeout_secs: float = 20.0
+    screens: str = "all"
+    max_wide_looks: int = 3
 
 
 # ── app ka config ────────────────────────────────────────────────────────────
@@ -259,6 +288,43 @@ class Cloud:
     purpose: str = "voice_beta_brain"  # hisaab mein dimagh ka naam
     # Gateway push-to-talk ki clip likhta hai (POST /v1/voice-beta/transcribe). Purana gateway = False.
     transcribe: bool = False
+    prompts: tuple[str, ...] = ()
+    compact_window: int = 0
+    catch_up: int = 0
+
+
+COMPACT_WINDOW_MIN = 100000
+COMPACT_WINDOW_MAX = 1000000
+
+
+def _compact_window(raw: Any) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 0
+    return raw if COMPACT_WINDOW_MIN <= raw <= COMPACT_WINDOW_MAX else 0
+
+
+def _catch_up_chars(raw: Any) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 0
+    return raw if CATCH_UP_MIN_CHARS <= raw <= CATCH_UP_MAX_CHARS else 0
+
+
+@dataclass
+class Gateway:
+    url: str = ""
+    token: str = ""
+    purpose: str = "voice_beta_brain"
+    compact_window: int = 0
+    catch_up: int = 0
+
+
+@dataclass
+class Language:
+    id: str = ""
+    name: str = ""
+    native: str = ""
+    script: str = "native"
+    stt: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -294,12 +360,22 @@ class Agent:
     # Raasta khulte hi salaam? False = baat-cheet Awareness ne kholi hai: Stonic
     # ki pehli baat wohi hogi jo wo kehna chahta tha (salaam + baat = do dafa bolna).
     greet: bool = True
+    catch_up: "CatchUp | None" = None
 
 
 @dataclass
 class HistoryTurn:
     role: str  # "user" ya "assistant"
     text: str
+
+
+@dataclass
+class CatchUp:
+    lines: list[HistoryTurn] = field(default_factory=list)
+    first: bool = False
+    summary: str = ""
+    more: bool = False
+    through: float = 0.0
 
 
 @dataclass
@@ -343,6 +419,7 @@ class AppConfig:
     cloud: Cloud
     agent: Agent = field(default_factory=Agent)
     screen_aim: str = "off"
+    gateway: Gateway = field(default_factory=Gateway)
     # User ki "Stay quiet" setting (app ki Stonic Voice Settings). Default band.
     stay_quiet: bool = False
     skills: Skills = field(default_factory=Skills)
@@ -352,12 +429,15 @@ class AppConfig:
     # Push-to-talk ki baari clip ki shakl mein likhi jaye (clip_ears.py) — app tab bhejti
     # hai jab raasta mojood ho (Cloud: gateway ne bataya; apni key: Gemini key hai).
     clip: bool = False
+    language: Language | None = None
+    people: PeopleConfig = field(default_factory=PeopleConfig)
 
 
 @dataclass
 class Settings:
     ears: Ears = field(default_factory=Ears)
     turn: Turn = field(default_factory=Turn)
+    hold: Hold = field(default_factory=Hold)
     voice: Voice = field(default_factory=Voice)
     limits: BrainLimits = field(default_factory=BrainLimits)
     session: Session = field(default_factory=Session)
@@ -370,6 +450,7 @@ class Settings:
     mode: str = "custom"  # cloud | custom
     voice_engine: str = "live"  # live | tts — sirf mode = custom par
     cloud: Cloud = field(default_factory=Cloud)
+    gateway: Gateway = field(default_factory=Gateway)
     agent: Agent = field(default_factory=Agent)
     screen_aim: str = "off"  # off | claude | uitars
     # User ne Settings mein "Stay quiet" chalu kiya (24 Oct 2026: default BAND —
@@ -384,6 +465,16 @@ class Settings:
     listen: str = "conversation"
     # App ne clip kaan maange (AppConfig.clip) — asal faisla `clip_ears` mein.
     clip: bool = False
+    language: Language | None = None
+    people: PeopleConfig = field(default_factory=PeopleConfig)
+
+    @property
+    def catch_up_chars(self) -> int:
+        return self.cloud.catch_up if self.is_cloud else self.gateway.catch_up
+
+    @property
+    def uses_people(self) -> bool:
+        return self.uses_agent and self.people.ready
 
     @property
     def push_to_talk(self) -> bool:
@@ -466,17 +557,20 @@ class Settings:
             "ears": {"model": self.ears.clip_model if self.clip_ears else self.ears.model, "clip": self.clip_ears},
             "keys": {name: bool(getattr(self.keys, name)) for name in ("gemini", "gemini_backup", "anthropic", "groq", "openrouter")},
             "cloud": bool(self.cloud.url and self.cloud.token),
+            "gateway": bool(self.gateway.url and self.gateway.token),
             "agent": {"on": self.uses_agent, "tools": len(self.agent.tools), "memory_chars": len(self.agent.memory), "memory_dir": bool(self.agent.memory_dir), "history": len(self.agent.history), "session": bool(self.agent.session)},
             "screen": {"on": self.uses_screen, "aim": self.screen_aim},
             "floor": self.uses_floor,
+            "people": len(self.people.people) if self.uses_people else 0,
             "listen": self.listen,
+            "language": self.language.id if self.language else "auto",
             "life": self.life is not None,
             "skills": len(self.skills.names) if self.skills.on else 0,
         }
 
 
 _FILE_SECTIONS = {
-    "ears": "ears", "turn": "turn", "voice": "voice", "brain": "limits", "session": "session", "agent": "agent_limits", "screen": "screen_limits",
+    "ears": "ears", "turn": "turn", "hold": "hold", "voice": "voice", "brain": "limits", "session": "session", "agent": "agent_limits", "screen": "screen_limits",
     "floor": "floor_limits",
 }
 
@@ -505,7 +599,46 @@ def _text(value: Any, limit: int) -> str:
     return str(value if value is not None else "").strip()[:limit]
 
 
+def _prompt_part(value: Any, limit: int) -> str:
+    text = str(value if value is not None else "").strip()
+    if MARKER_PREFIX not in text:
+        return text[:limit]
+    return text if len(text) <= limit * MARKER_ROOM else ""
+
+
 _GATEWAY_URL = re.compile(r"https?://[A-Za-z0-9.-]+(:\d+)?")
+_PROMPT_RECIPE = re.compile(r"[a-z][a-z0-9_.-]{1,63}")
+MAX_PROMPT_RECIPES = 32
+
+
+def _parse_recipes(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        return ()
+    out: list[str] = []
+    for item in raw:
+        name = _text(item, 64)
+        if _PROMPT_RECIPE.fullmatch(name) and name not in out:
+            out.append(name)
+        if len(out) >= MAX_PROMPT_RECIPES:
+            break
+    return tuple(out)
+
+
+def _parse_gateway(raw: Any) -> Gateway:
+    """Optional gateway metadata for ARIAL — never required in custom/BYOK mode."""
+    if not isinstance(raw, dict):
+        return Gateway()
+    url = _text(raw.get("url"), MAX_URL_CHARS).rstrip("/")
+    token = _text(raw.get("token"), MAX_TOKEN_CHARS)
+    if not url or not token or not _GATEWAY_URL.fullmatch(url):
+        return Gateway()
+    return Gateway(
+        url=url,
+        token=token,
+        purpose=_text(raw.get("purpose"), 40) or Gateway.purpose,
+        compact_window=_compact_window(raw.get("compact_window")),
+        catch_up=_catch_up_chars(raw.get("catch_up")),
+    )
 
 
 def _parse_cloud(raw: Any) -> Cloud:
@@ -518,6 +651,9 @@ def _parse_cloud(raw: Any) -> Cloud:
         reasoning=_text(raw.get("reasoning"), 20).lower(),
         purpose=_text(raw.get("purpose"), 40) or Cloud.purpose,
         transcribe=raw.get("transcribe") is True,
+        prompts=_parse_recipes(raw.get("prompts")),
+        compact_window=_compact_window(raw.get("compact_window")),
+        catch_up=_catch_up_chars(raw.get("catch_up")),
     )
     if not _GATEWAY_URL.fullmatch(cloud.url):
         raise ConfigError("bad_config", "cloud.url: gateway ka pata chahiye")
@@ -582,6 +718,7 @@ def _parse_agent(raw: Any) -> Agent:
         session=_parse_session(raw.get("session")),
         awareness=_text(raw.get("awareness"), MAX_AWARENESS_CHARS),
         greet=raw.get("greet") is not False,
+        catch_up=_parse_catch_up(raw.get("catch_up")),
     )
 
 
@@ -673,6 +810,54 @@ def _parse_history(raw: Any) -> list[HistoryTurn]:
     return list(reversed(kept))
 
 
+def _parse_catch_up(raw: Any) -> CatchUp | None:
+    if not isinstance(raw, dict):
+        return None
+    items = raw.get("lines")
+    items = items[-MAX_CATCH_UP_LINES:] if isinstance(items, list) else []
+    lines: list[HistoryTurn] = []
+    for item in items:
+        if not isinstance(item, dict) or item.get("role") not in ("user", "assistant"):
+            continue
+        text = " ".join(str(item.get("text") or "").split())[:MAX_HISTORY_TURN_CHARS]
+        if text:
+            lines.append(HistoryTurn(role=item["role"], text=text))
+    if not lines:
+        return None
+    through = raw.get("through")
+    return CatchUp(
+        lines=lines,
+        first=raw.get("first") is True,
+        summary=str(raw.get("summary") or "").strip()[:MAX_CATCH_UP_SUMMARY_CHARS],
+        more=raw.get("more") is True,
+        through=float(through) if isinstance(through, (int, float)) and not isinstance(through, bool) and through > 0 else 0.0,
+    )
+
+
+def _parse_language(raw: Any) -> Language | None:
+    if not isinstance(raw, dict):
+        return None
+    codes: list[str] = []
+    for code in raw.get("stt") if isinstance(raw.get("stt"), list) else []:
+        text = _text(code, 20)
+        if _LANGUAGE_CODE.fullmatch(text) and text not in codes:
+            codes.append(text)
+        if len(codes) >= MAX_LANGUAGE_CODES:
+            break
+    language_id = _text(raw.get("id"), 20)
+    name = _text(raw.get("name"), MAX_NAME_CHARS)
+    if not language_id or not name or not codes:
+        return None
+    script = _text(raw.get("script"), 10).lower()
+    return Language(
+        id=language_id,
+        name=name,
+        native=_text(raw.get("native"), MAX_NAME_CHARS),
+        script=script if script in LANGUAGE_SCRIPTS else "native",
+        stt=codes,
+    )
+
+
 def parse_app_config(payload: Any) -> AppConfig:
     """App ka bheja hua config jaancho. Jo ghalat ho us par saaf wajah."""
     if not isinstance(payload, dict):
@@ -697,10 +882,12 @@ def parse_app_config(payload: Any) -> AppConfig:
 
     if mode == "cloud":
         cloud = _parse_cloud(payload.get("cloud"))
+        gateway = Gateway()
         # Dimagh ka model server ka faisla hai; yahan sirf wohi naam rakha jata hai.
         brain = Brain(provider=CLOUD_PROVIDER, model=cloud.brain_model, thinking=thinking)
     else:
         cloud = Cloud()
+        gateway = _parse_gateway(payload.get("gateway"))
         brain = Brain(
             provider=_text(raw_brain.get("provider"), 20).lower() or Brain.provider,
             model=_text(raw_brain.get("model"), MAX_MODEL_CHARS),
@@ -715,7 +902,7 @@ def parse_app_config(payload: Any) -> AppConfig:
         id=_text(raw_character.get("id"), 64).lower(),
         name=_text(raw_character.get("name"), MAX_NAME_CHARS),
         gender=_text(raw_character.get("gender"), 10).lower() or Character.gender,
-        prompt=_text(raw_character.get("prompt"), MAX_PROMPT_CHARS),
+        prompt=_prompt_part(raw_character.get("prompt"), MAX_PROMPT_CHARS),
     )
     if character.gender not in GENDER_NAMES:
         raise ConfigError("bad_config", f"character.gender '{character.gender}' — male ya female")
@@ -733,6 +920,7 @@ def parse_app_config(payload: Any) -> AppConfig:
         screen_aim = "claude"
     return AppConfig(
         mode=mode, voice_engine=voice_engine, brain=brain, character=character, keys=keys, cloud=cloud, agent=agent, screen_aim=screen_aim,
+        gateway=gateway,
         # Sirf saaf `true` par chalu — field na aaye (purani app) ya kuch aur ho to band.
         stay_quiet=payload.get("stay_quiet") is True,
         skills=_parse_skills(payload.get("skills")),
@@ -740,6 +928,8 @@ def parse_app_config(payload: Any) -> AppConfig:
         listen="ptt" if payload.get("listen") == "ptt" else "conversation",
         # Sirf saaf `true` par — purani app (field nahi) Live kaan par.
         clip=payload.get("clip") is True,
+        language=_parse_language(payload.get("language")),
+        people=parse_people(payload.get("people")),
     )
 
 
@@ -749,13 +939,24 @@ _app_config: AppConfig | None = None
 def _with_app_config(settings: Settings, app: AppConfig) -> Settings:
     settings.mode, settings.voice_engine = app.mode, app.voice_engine
     settings.brain, settings.character, settings.keys, settings.cloud = app.brain, app.character, app.keys, app.cloud
+    settings.gateway = app.gateway
     settings.agent = app.agent
     settings.screen_aim = app.screen_aim
     settings.stay_quiet = app.stay_quiet
     settings.skills = app.skills
     settings.listen = app.listen
     settings.clip = app.clip
+    settings.people = app.people
+    _with_language(settings, app.language)
     return _with_life(settings)
+
+
+def _with_language(settings: Settings, language: Language | None) -> None:
+    settings.language = language
+    if language is None:
+        return
+    settings.ears.languages = list(language.stt)
+    settings.ears.clip_languages = list(language.stt)
 
 
 def _with_life(settings: Settings) -> Settings:
@@ -791,6 +992,14 @@ def set_app_config(payload: Any) -> Settings:
     file_settings = _file_settings()  # file ki ghalti bhi yahin pakri jaye
     _app_config = parsed
     return _with_app_config(file_settings, parsed)
+
+
+def set_people(payload: Any) -> PeopleConfig:
+    global _app_config
+    people = parse_people(payload)
+    if _app_config is not None:
+        _app_config = replace(_app_config, people=people)
+    return people
 
 
 def clear_app_config() -> None:
@@ -908,7 +1117,7 @@ def system_prompt(settings: Settings) -> str:
     if settings.life is not None and settings.life.needs_name:
         # Naam abhi nahi — wo khud chunegi (life.py). "Stonic" naam us ke munh mein nahi.
         template = settings.life.unnamed_prompt(template)
-    return (
+    prompt_text = (
         template
         .replace("{{NAME}}", settings.character.name or "ARIAL")
         .replace("{{CHARACTER}}", settings.character.prompt)
@@ -918,6 +1127,15 @@ def system_prompt(settings: Settings) -> str:
         .replace("\n\n{{PERFORM_EXAMPLES}}", f"\n\n{extras['examples']}" if extras["examples"] else "")
         .strip()
     )
+    if settings.language is not None and settings.language.id not in ("", "auto"):
+        lang = settings.language
+        label = f"{lang.name} ({lang.native})" if lang.native and lang.native != lang.name else lang.name
+        script_note = (
+            "Write spoken lines in Roman/Latin script." if lang.script in ("roman", "latin")
+            else f"Write spoken lines in {label}'s natural script."
+        )
+        prompt_text += f"\n\n- Preferred spoken language: **{label}**. {script_note} Keep bracketed performance cues in English."
+    return prompt_text
 
 
 def history_prompt(settings: Settings) -> str:
@@ -987,6 +1205,24 @@ def agent_workspace() -> str:
 def agent_home() -> str:
     """SDK ka apna ghar (CLAUDE_CONFIG_DIR) — app deti hai; na de to temp mein."""
     home = os.environ.get("STONIC_VOICE_AGENT_HOME", "").strip() or os.path.join(tempfile.gettempdir(), "stonic-voice-agent")
+    os.makedirs(home, exist_ok=True)
+    return home
+
+
+def talks_dir() -> str:
+    return os.path.join(agent_home(), "projects")
+
+
+def pc_values(settings: Settings, now: float | None = None) -> dict[str, Any]:
+    home = agent_workspace()
+    return {
+        "opened": time.strftime("%A, %d %B %Y, %I:%M %p", time.localtime(now)),
+        "account": os.environ.get("USERNAME") or os.path.basename(home),
+        "home": home,
+        "folders": [[name, _known_folder(folder_id, os.path.join(home, name))] for name, folder_id in _KNOWN_FOLDERS.items()],
+        "computer": os.environ.get("COMPUTERNAME", "unknown"),
+        "user": settings.agent.user_name,
+    }
     os.makedirs(home, exist_ok=True)
     return home
 
@@ -1280,6 +1516,12 @@ def agent_thinking(model: str, level: str) -> dict[str, str] | None:
     (pehla lafz ~0.9 s). Baqi models par `effort` hi raftaar ka dasta hai.
     """
     return {"type": "disabled"} if level == "low" and "haiku" in model.lower() else None
+
+
+def chat_thinking(model: str, level: str) -> dict[str, str] | None:
+    if "claude" in model.lower():
+        return {"type": "adaptive", "display": "omitted"}
+    return agent_thinking(model, level)
 
 
 def hint_phrases(settings: Settings) -> list[str]:

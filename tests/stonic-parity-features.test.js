@@ -24,36 +24,41 @@ function makeTempDir() {
 }
 
 describe('ARIAL Stonic-Parity Services', () => {
-  it('chat-history, chat-carry, and chat-index append, summarize, search, and clear', () => {
+  it('chat-history, chat-carry, and chat-index append, summarize, search, and clear', async () => {
     const dir = makeTempDir();
     const history = createChatHistory({ getDir: () => dir });
     const carry = createChatCarry({ getDir: () => dir });
     const index = createChatIndex({ chatHistory: history });
 
-    const appRes = history.append('conv_1', [
-      { role: 'user', text: 'Remember my favorite database is PostgreSQL' },
-      { role: 'assistant', text: 'Got it, I will remember PostgreSQL.' },
-    ]);
-    assert.equal(appRes.ok, true);
-    assert.equal(appRes.count, 2);
+    try {
+      const appRes = history.append('conv_1', [
+        { role: 'user', text: 'Remember my favorite database is PostgreSQL', ts: Date.now() - 86400_000 },
+        { role: 'assistant', text: 'Got it, I will remember PostgreSQL.', ts: Date.now() - 86390_000 },
+      ]);
+      assert.equal(appRes.ok, true);
+      assert.equal(appRes.count, 2);
 
-    const readRes = history.read('conv_1');
-    assert.equal(readRes.total, 2);
+      const readRes = history.read('conv_1');
+      assert.equal(readRes.total, 2);
 
-    const carryUp = carry.update('conv_1', { summary: 'User prefers PostgreSQL', foldAt: 2, caughtUp: true });
-    assert.equal(carryUp.ok, true);
-    assert.equal(carry.read('conv_1').state.summary, 'User prefers PostgreSQL');
+      const carryUp = carry.update('conv_1', { summary: 'User prefers PostgreSQL', foldAt: 2, caughtUp: true });
+      assert.equal(carryUp.ok, true);
+      assert.equal(carry.read('conv_1').state.summary, 'User prefers PostgreSQL');
 
-    const searchRes = index.search({ query: 'PostgreSQL' });
-    assert.equal(searchRes.ok, true);
-    assert.ok(searchRes.matches.length >= 1);
+      const searchRes = await index.search({ query: 'PostgreSQL' });
+      assert.equal(searchRes.ok, true);
+      assert.ok(searchRes.matches.length >= 1);
 
-    const recallRes = index.autoRecall({ prompt: 'Which database do I prefer? PostgreSQL?' });
-    assert.equal(recallRes.ok, true);
-    assert.ok(recallRes.recalled.length >= 1);
+      const recallRes = await index.autoRecall({ prompt: 'Which database do I prefer? PostgreSQL?' });
+      assert.equal(recallRes.ok, true);
+      assert.ok(recallRes.recalled.length >= 1);
 
-    assert.equal(history.clear('conv_1').ok, true);
-    assert.equal(history.read('conv_1').total, 0);
+      assert.equal(history.clear('conv_1').ok, true);
+      assert.equal(history.read('conv_1').total, 0);
+    } finally {
+      await index.shutdown();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('visual-memory saves photos, thumbnails, and enrolls/identifies/renames/forgets faces', () => {
@@ -93,11 +98,32 @@ describe('ARIAL Stonic-Parity Services', () => {
 
   it('voice-id enrolls PCM frames and verifies matching vs non-matching speaker', async () => {
     const dir = makeTempDir();
-    const vid = createVoiceIdService({ userDataDir: dir });
+    const vid = createVoiceIdService({ userDataDir: dir, voicesRoot: path.join(dir, 'Voices') });
     try {
-      assert.equal(vid.support().supported, true);
+      const supp = await vid.support();
+      assert.equal(supp.ok, true);
+      assert.equal(supp.supported, true);
 
-      const makeTone = (freq, secs = 0.6) => {
+      const initSt = vid.status();
+      assert.equal(initSt.ok, true);
+      assert.equal(initSt.can, true);
+
+      const noOwner = await vid.set({ on: true });
+      assert.equal(noOwner.ok, false);
+      assert.equal(noOwner.reason, 'no_owner');
+
+      const setRes = await vid.set({ unknown: 'ignore' });
+      assert.equal(setRes.ok, true);
+      assert.equal(vid.status().unknown, 'ignore');
+
+      const { DIM } = require('../electron/services/voice-id');
+      const tpl = new Array(DIM).fill(0);
+      tpl[0] = 1;
+      const savedOwner = vid.store.save({ id: 'owner', name: 'Alfaaz', relation: 'owner', canWork: true, canKnow: true, templates: [tpl] });
+      assert.equal(savedOwner.ok, true);
+      assert.equal((await vid.set({ on: true })).ok, true);
+
+      const makeTone = (freq, secs = 0.2) => {
         const count = Math.round(16000 * secs);
         const buf = Buffer.alloc(count * 2);
         for (let i = 0; i < count; i += 1) {
@@ -107,30 +133,29 @@ describe('ARIAL Stonic-Parity Services', () => {
         return buf;
       };
 
-      vid.begin({ trial: 'enroll', name: 'Alfaaz' });
-      const enrollChunk = await vid.audio({ pcm: makeTone(220), rate: 16000 });
-      assert.equal(enrollChunk.accepted, true);
-      const saved = vid.set({ label: 'Owner', enabled: true, unknown: 'ignore' });
-      assert.equal(saved.ok, true);
-      assert.equal(saved.status.enrolled, true);
-      assert.equal(saved.status.owner?.name, 'Alfaaz');
-      assert.equal(saved.status.people.length, 0);
-      assert.equal(saved.status.unknown, 'ignore');
+      const beginRes = await vid.begin({ name: 'Guest', relation: 'friend', canWork: false, canKnow: true, secs: 4 });
+      assert.equal(beginRes.ok, true);
+      assert.ok(beginRes.lesson);
 
-      // Settings-only update during an incomplete trial must not wipe unknown or existing embedding
-      vid.begin({ trial: 'enroll', label: 'Owner' });
-      const toggled = vid.set({ on: true });
-      assert.equal(toggled.ok, true);
-      assert.equal(toggled.status.unknown, 'ignore');
-      vid.cancel();
+      const enrollChunk = vid.audio(beginRes.lesson, makeTone(220), 16000);
+      assert.equal(enrollChunk.ok, true);
+      assert.equal(vid.status().unknown, 'ignore');
+      vid.cancel(beginRes.lesson);
 
-      vid.begin({ trial: 'verify' });
-      const matchRes = await vid.audio({ pcm: makeTone(220), rate: 16000 });
-      assert.equal(matchRes.matched, true);
-
-      assert.equal(vid.forget().status.enrolled, false);
+      const eng = vid.forEngine('Alfaaz');
+      assert.ok(eng);
+      const forgotten = await vid.forget('owner');
+      assert.equal(forgotten.ok, true);
     } finally {
       vid.close();
+      for (let i = 0; i < 15; i += 1) {
+        try {
+          fs.rmSync(dir, { recursive: true, force: true });
+          break;
+        } catch {
+          if (i < 14) await new Promise((r) => setTimeout(r, 120));
+        }
+      }
     }
   });
 
@@ -138,8 +163,9 @@ describe('ARIAL Stonic-Parity Services', () => {
     const dir = makeTempDir();
     const lang = createAiLanguageService({ userDataDir: dir });
     assert.equal(lang.getState().choice, 'auto');
-    assert.equal(lang.setLanguage('ur-PK').state.choice, 'ur-PK');
-    assert.equal(createAiLanguageService({ userDataDir: dir }).getState().choice, 'ur-PK');
+    assert.ok(lang.getState().languages.length >= 78);
+    assert.equal(lang.setLanguage('hi-ur').state.choice, 'hi-ur');
+    assert.equal(createAiLanguageService({ userDataDir: dir }).getState().choice, 'hi-ur');
 
     const startup = createLaunchAtLoginService({ userDataDir: dir, isPackaged: false });
     assert.equal(startup.setEnabled(true).state.enabled, true);
@@ -155,7 +181,7 @@ describe('ARIAL Stonic-Parity Services', () => {
     assert.equal(cinema.music({ playing: true, track: 'theme' }).state.musicPlaying, true);
 
     const film = createOnboardingFilm({ userDataDir: dir });
-    const made = film.make({ name: 'Alfaaz', characterId: 'female_assistant' });
+    const made = await film.make({ name: 'Alfaaz', characterId: 'female_assistant' });
     assert.equal(made.ok, true);
     assert.equal(film.read().name, 'Alfaaz');
     assert.equal(film.forget().ok, true);

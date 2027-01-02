@@ -31,6 +31,7 @@ let _awarenessManager = null;
 let _memoryService = null;
 let _faceLockManager = null;
 let _voiceBetaManager = null;
+let _voiceIdService = null;
 let _fileMemoryService = null;
 let _subAgentManager = null;
 let _remoteServer = null;
@@ -95,7 +96,7 @@ function registerDomainHandlers({ getMediaDir } = {}) {
 
   // ARIAL v3.1.28 feature handlers (78 languages, Voice Recognition, Startup, Chat clear, Visual Memories)
   try {
-    registerV3128Handlers();
+    registerV3128Handlers({ getVoiceIdService: () => _voiceIdService });
   } catch (err) {
     console.warn('[IPC] registerV3128Handlers error:', err?.message || err);
   }
@@ -104,7 +105,7 @@ function registerDomainHandlers({ getMediaDir } = {}) {
   for (const [label, fn] of [
     ['registerChatHandlers', registerChatHandlers],
     ['registerVisualMemoryHandlers', registerVisualMemoryHandlers],
-    ['registerVoiceIdHandlers', registerVoiceIdHandlers],
+    ['registerVoiceIdHandlers', () => registerVoiceIdHandlers({ getVoiceIdService: () => _voiceIdService, getMainWindow })],
     ['registerLanguageAndStartupHandlers', registerLanguageAndStartupHandlers],
     ['registerCinemaAndFilmHandlers', () => registerCinemaAndFilmHandlers({ getMainWindow })],
   ]) {
@@ -216,14 +217,33 @@ function setVoiceBetaManager(mgr) {
     _voiceBetaManager.setWindow(_mainWindow);
   }
   if (_voiceBetaManager?.setVoices) {
-    try {
-      const { getVoiceIdService } = require('./voice-id-handlers');
-      _voiceBetaManager.setVoices(getVoiceIdService());
-    } catch {}
+    if (_voiceIdService) {
+      _voiceBetaManager.setVoices(_voiceIdService);
+    } else {
+      try {
+        const { getVoiceIdService: getFallbackVoiceIdService } = require('./voice-id-handlers');
+        _voiceBetaManager.setVoices(getFallbackVoiceIdService());
+      } catch {}
+    }
+  }
+  if (_voiceBetaManager?.setFileMemory && _fileMemoryService) {
+    _voiceBetaManager.setFileMemory(_fileMemoryService);
+  }
+}
+function getVoiceIdService() { return _voiceIdService; }
+function setVoiceIdService(svc) {
+  _voiceIdService = svc;
+  if (_voiceBetaManager?.setVoices && _voiceIdService) {
+    _voiceBetaManager.setVoices(_voiceIdService);
   }
 }
 function getFileMemoryService() { return _fileMemoryService; }
-function setFileMemoryService(svc) { _fileMemoryService = svc; }
+function setFileMemoryService(svc) {
+  _fileMemoryService = svc;
+  if (_voiceBetaManager?.setFileMemory && _fileMemoryService) {
+    _voiceBetaManager.setFileMemory(_fileMemoryService);
+  }
+}
 function getSubAgentManager() { return _subAgentManager; }
 function setSubAgentManager(mgr) { _subAgentManager = mgr; }
 function getRemoteServer() { return _remoteServer; }
@@ -246,6 +266,8 @@ module.exports = {
   setFaceLockManager,
   getVoiceBetaManager,
   setVoiceBetaManager,
+  getVoiceIdService,
+  setVoiceIdService,
   getFileMemoryService,
   setFileMemoryService,
   getSubAgentManager,

@@ -3,6 +3,7 @@ import { BeforeInstallPromptEvent, CharacterItem, ConfirmRequest, Page, UndoStat
 import type { PairedPcRecord } from '../lib/crypto';
 import { PushSettingsSection } from './PushSettingsSection';
 import { BellIcon } from './NotificationIcons';
+import { canUseCallPip } from '../lib/callPip';
 import {
   BrainIcon,
   CheckIcon,
@@ -14,6 +15,7 @@ import {
   LogOutIcon,
   MonitorIcon,
   PhoneIcon,
+  RefreshCwIcon,
   SettingsIcon,
   Undo2Icon,
   XIcon,
@@ -287,6 +289,7 @@ interface SettingsDialogProps {
   look: 'waves' | 'bob' | 'silk';
   avatarOn: boolean;
   notifStatus: string;
+  swUpdateReady?: boolean;
   onSelectChar: (id: string) => void;
   onSetLook: (look: 'waves' | 'bob' | 'silk') => void;
   onToggleAvatar: () => void;
@@ -294,6 +297,8 @@ interface SettingsDialogProps {
   onOpenNotifications?: () => void;
   onSubscriptionChanged?: () => void;
   onReplayWelcome?: () => void;
+  onApplySwUpdate?: () => void;
+  onCheckSwUpdate?: () => void;
   onUnpair: () => void;
   onClose: () => void;
 }
@@ -310,6 +315,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   look,
   avatarOn,
   notifStatus: _notifStatus,
+  swUpdateReady = false,
   onSelectChar,
   onSetLook,
   onToggleAvatar,
@@ -317,41 +323,50 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   onOpenNotifications,
   onSubscriptionChanged,
   onReplayWelcome,
+  onApplySwUpdate,
+  onCheckSwUpdate,
   onUnpair,
   onClose,
 }) => {
-  if (!open) return null;
-
   const isMale = (c: CharacterItem) => c.gender === 'male' || /^male_/i.test(c.id);
   const femaleList = characters.filter((c) => !isMale(c));
   const maleList = characters.filter((c) => isMale(c));
+  const activeIsMale = characters.some((c) => c.id === activeCharId && isMale(c));
+  const [charTab, setCharTab] = React.useState<'female' | 'male'>(activeIsMale ? 'male' : 'female');
 
-  const renderGroup = (label: string, list: CharacterItem[]) =>
-    list.length === 0 ? null : (
-      <div className="mb-4">
-        <p className="mb-2 text-[11.5px] font-medium uppercase tracking-wider text-white/40">{label}</p>
-        <div className="flex flex-wrap gap-2">
-          {list.map((c) => {
-            const active = c.id === activeCharId;
-            return (
-              <button
-                key={c.id}
-                type="button"
-                disabled={active}
-                onClick={() => onSelectChar(c.id)}
-                aria-pressed={active}
-                className={`flex h-10 max-w-full items-center gap-1.5 rounded-full border px-4 text-[13.5px] font-medium transition-colors ${
-                  active
-                    ? 'border-white/20 bg-white/10 text-white'
-                    : 'border-white/10 text-white/65 hover:bg-white/[0.06] hover:text-white'
-                }`}
-              >
-                {active && <CheckIcon size={14} className="shrink-0 text-j-green" strokeWidth={2.5} />}
-                <span className="truncate">{c.character || c.name || c.id}</span>
-              </button>
-            );
-          })}
-        </div>
+  React.useEffect(() => {
+    if (open) setCharTab(activeIsMale ? 'male' : 'female');
+  }, [open, activeIsMale]);
+
+  if (!open) return null;
+
+  const shownChars = charTab === 'male' ? maleList : femaleList;
+
+  const renderCharChips = (list: CharacterItem[]) =>
+    list.length === 0 ? (
+      <p className="text-[12.5px] text-white/40">None available</p>
+    ) : (
+      <div className="flex flex-wrap gap-2">
+        {list.map((c) => {
+          const active = c.id === activeCharId;
+          return (
+            <button
+              key={c.id}
+              type="button"
+              disabled={active}
+              onClick={() => onSelectChar(c.id)}
+              aria-pressed={active}
+              className={`flex h-10 max-w-full items-center gap-1.5 rounded-full border px-4 text-[13.5px] font-medium transition-colors ${
+                active
+                  ? 'border-white/20 bg-white/10 text-white'
+                  : 'border-white/10 text-white/65 hover:bg-white/[0.06] hover:text-white'
+              }`}
+            >
+              {active && <CheckIcon size={14} className="shrink-0 text-j-green" strokeWidth={2.5} />}
+              <span className="truncate">{c.character || c.name || c.id}</span>
+            </button>
+          );
+        })}
       </div>
     );
 
@@ -392,8 +407,24 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 
               <section>
                 {section === 'all' && <h3 className="mb-3 text-[13px] font-semibold text-white">Character</h3>}
-                {renderGroup('Female', femaleList)}
-                {renderGroup('Male', maleList)}
+                <div className="mb-3 flex gap-1.5 rounded-xl border border-white/10 bg-black/30 p-1">
+                  {(['female', 'male'] as const).map((tab) => {
+                    const active = charTab === tab;
+                    return (
+                      <button
+                        key={tab}
+                        type="button"
+                        onClick={() => setCharTab(tab)}
+                        className={`flex-1 rounded-lg py-1.5 text-[12.5px] font-medium capitalize transition-colors ${
+                          active ? 'bg-white/10 text-white' : 'text-white/50 hover:text-white/80'
+                        }`}
+                      >
+                        {tab}
+                      </button>
+                    );
+                  })}
+                </div>
+                {renderCharChips(shownChars)}
               </section>
 
               <section>
@@ -467,6 +498,24 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   <span className="font-mono text-[11px] uppercase tracking-wider text-white/50">Replay</span>
                 </button>
               )}
+              {(onApplySwUpdate || onCheckSwUpdate) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (swUpdateReady && onApplySwUpdate) onApplySwUpdate();
+                    else if (onCheckSwUpdate) onCheckSwUpdate();
+                  }}
+                  className="flex h-11 w-full items-center justify-between rounded-xl border border-white/10 bg-white/[0.04] px-4 text-[13.5px] font-medium text-white/85"
+                >
+                  <span className="flex items-center gap-2">
+                    <RefreshCwIcon size={14} className={swUpdateReady ? 'text-j-cyan' : 'text-white/45'} />
+                    {swUpdateReady ? 'App update ready' : 'Check for app update'}
+                  </span>
+                  <span className={`font-mono text-[11px] uppercase tracking-wider ${swUpdateReady ? 'text-j-cyan' : 'text-white/50'}`}>
+                    {swUpdateReady ? 'Update' : 'Check'}
+                  </span>
+                </button>
+              )}
               {paired && (
                 <button
                   type="button"
@@ -491,6 +540,7 @@ export const HowCallsWorkSheet: React.FC<{ open: boolean; charName: string; onCl
   onClose,
 }) => {
   if (!open) return null;
+  const canMinimize = canUseCallPip();
   return (
     <div className="fixed inset-0 z-[60] flex items-end justify-center">
       <div onClick={onClose} className="absolute inset-0 bg-black/60" />
@@ -498,14 +548,191 @@ export const HowCallsWorkSheet: React.FC<{ open: boolean; charName: string; onCl
         <div className="sheet-grip" />
         <h2 className="mt-5 text-[19px] font-semibold text-white">How calls work</h2>
         <div className="mt-3 space-y-3 text-[14px] leading-relaxed text-white/65">
-          <p>Voice calls stream directly between your phone and ARIAL on your PC over encrypted WebRTC audio.</p>
-          <p>Keep the call screen open while talking, or tap <strong className="text-white">Lock</strong> before putting your phone in your pocket.</p>
+          <p>Voice calls stream directly between your phone and ARIAL on your PC over encrypted WebRTC &amp; relay audio.</p>
+          <p>
+            Keep the call screen open while talking
+            {canMinimize ? (
+              <>
+                , tap <strong className="text-white">Minimize</strong> to keep a floating call window while using other apps
+              </>
+            ) : null}
+            , or tap <strong className="text-white">Lock</strong> before putting your phone in your pocket.
+          </p>
           <p>Tap the Camera button during a call to show {charName} anything around you (GPS &amp; EXIF metadata are stripped automatically).</p>
         </div>
         <button type="button" onClick={onClose} className="btn-ice mt-6 h-[50px] w-full text-[15px]">
           Got it
         </button>
       </section>
+    </div>
+  );
+};
+
+const UPD_R = 33;
+const UPD_C = 2 * Math.PI * UPD_R;
+
+export const UpdateModal: React.FC<{
+  open: boolean;
+  updating: boolean;
+  onUpdate: () => void;
+  onLater: () => void;
+}> = ({ open, updating, onUpdate, onLater }) => {
+  if (!open) return null;
+  return (
+    <div className="fixed inset-0 z-[80] flex items-end justify-center px-3 pb-3 sm:items-center">
+      <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/60 to-black/40" />
+      <div className="relative w-full max-w-[26rem] pb-safe">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="update-title"
+          aria-busy={updating}
+          className={`rounded-[28px] border border-white/[0.1] bg-[#0b1217] px-6 pt-8 text-center transition-[padding] duration-500 ${
+            updating ? 'pb-8' : 'pb-4'
+          } shadow-[0_24px_60px_rgba(0,0,0,0.6)]`}
+        >
+          <div className="relative mx-auto flex h-[72px] w-[72px] items-center justify-center">
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 72 72"
+              className={`absolute inset-0 h-full w-full ${updating ? 'animate-spin' : ''}`}
+              style={updating ? { animationDuration: '1.4s' } : undefined}
+            >
+              <circle cx="36" cy="36" r={UPD_R} fill="none" stroke="white" strokeOpacity="0.12" strokeWidth="1.5" />
+              <circle
+                cx="36"
+                cy="36"
+                r={UPD_R}
+                fill="none"
+                stroke="rgb(var(--j-cyan-rgb))"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeDasharray={`${UPD_C * 0.26} ${UPD_C}`}
+                className={`transition-opacity duration-500 ${updating ? 'opacity-100' : 'opacity-0'}`}
+              />
+            </svg>
+            <img src="/icon-192.png" alt="" className="h-10 w-10 rounded-[10px] object-contain" />
+          </div>
+
+          <h2 id="update-title" className="mt-5 text-[20px] font-semibold tracking-[-0.01em] text-white">
+            {updating ? 'Updating…' : 'A new version is ready'}
+          </h2>
+          <p className="mt-1.5 text-[14.5px] leading-relaxed text-white/55">
+            {updating ? 'The app will reopen in a moment.' : 'It takes a few seconds.'}
+          </p>
+
+          {!updating && (
+            <div>
+              <button type="button" onClick={onUpdate} className="btn-ice mt-7 h-[54px] w-full text-[16px]">
+                Update Now
+              </button>
+              <button
+                type="button"
+                onClick={onLater}
+                className="mt-1 h-12 w-full rounded-full text-[14.5px] font-medium text-white/50 transition-colors active:text-white"
+              >
+                Later
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const ReachPromptBanner: React.FC<{
+  open: boolean;
+  charName: string;
+  busy: boolean;
+  error?: string | null;
+  onEnable: () => void;
+  onDismiss: () => void;
+}> = ({ open, charName, busy, error, onEnable, onDismiss }) => {
+  if (!open) return null;
+  return (
+    <div
+      className="fixed inset-x-3 bottom-[max(0.75rem,env(safe-area-inset-bottom))] z-[55] mx-auto max-w-md rounded-2xl border border-white/10 bg-[#141414]/95 p-4 shadow-2xl backdrop-blur-md"
+      role="region"
+      aria-label="Notifications"
+    >
+      <div className="flex items-start gap-3">
+        <BellIcon size={18} className="mt-0.5 shrink-0 text-j-cyan" />
+        <p className="text-[13.5px] leading-relaxed text-white/85">
+          Turn on notifications so {charName} can reach you for reminders and approvals.
+        </p>
+      </div>
+      {error && <p className="mt-2 pl-[30px] text-[12px] leading-relaxed text-amber-300/90">{error}</p>}
+      <div className="mt-3.5 flex gap-2 pl-[30px]">
+        <button
+          type="button"
+          onClick={onEnable}
+          disabled={busy}
+          className="h-9 rounded-full bg-white px-5 text-[13px] font-semibold text-black transition-transform active:scale-[0.97] disabled:opacity-60"
+        >
+          {busy ? 'Turning on…' : 'Turn on'}
+        </button>
+        <button
+          type="button"
+          onClick={onDismiss}
+          disabled={busy}
+          className="h-9 rounded-full px-4 text-[13px] font-medium text-white/55 transition-colors active:text-white"
+        >
+          Not now
+        </button>
+      </div>
+    </div>
+  );
+};
+
+export const ReachIncomingSheet: React.FC<{
+  data: { title: string; body: string; at: number } | null;
+  charName: string;
+  pcOnline: boolean;
+  onCall: () => void;
+  onOpenNotifications: () => void;
+  onDismiss: () => void;
+}> = ({ data, charName, pcOnline, onCall, onOpenNotifications, onDismiss }) => {
+  if (!data) return null;
+  return (
+    <div className="fixed inset-0 z-[72] flex items-end justify-center bg-black/75 px-4 pb-6 backdrop-blur-sm sm:items-center">
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="w-full max-w-sm rounded-[28px] border border-white/[0.1] bg-[#0b1217] p-6 text-center shadow-[0_24px_60px_rgba(0,0,0,0.65)] pb-safe"
+      >
+        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-j-cyan/15 text-j-cyan">
+          <BellIcon size={22} />
+        </div>
+        <h2 className="mt-4 text-[19px] font-semibold text-white">{data.title || charName}</h2>
+        {data.body && <p className="mt-2 text-[14.5px] leading-relaxed text-white/75">{data.body}</p>}
+        <p className="mt-2 font-mono text-[11px] text-white/40">
+          {new Date(data.at || Date.now()).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+        </p>
+
+        <div className="mt-6 flex flex-col gap-2">
+          {pcOnline && (
+            <button type="button" onClick={onCall} className="btn-ice h-[52px] w-full text-[15.5px]">
+              <PhoneIcon size={17} strokeWidth={2.3} />
+              Call {charName}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onOpenNotifications}
+            className="flex h-11 w-full items-center justify-center rounded-full border border-white/15 bg-white/[0.06] text-[14px] font-medium text-white/85"
+          >
+            Open notifications
+          </button>
+          <button
+            type="button"
+            onClick={onDismiss}
+            className="h-10 w-full rounded-full text-[13.5px] font-medium text-white/50 hover:text-white"
+          >
+            Not now
+          </button>
+        </div>
+      </div>
     </div>
   );
 };

@@ -169,4 +169,149 @@ function createChatHistory({ getDir, logger = console } = {}) {
   };
 }
 
-module.exports = { createChatHistory, isChatId };
+const _chatHistoryFs = require('fs');
+const _chatHistoryPath = require('path');
+
+function chatStartedAt(entries) {
+  if (!Array.isArray(entries)) return 0;
+  let earliest = Infinity;
+  for (const e of entries) {
+    if (!e || typeof e !== 'object') continue;
+    const raw = e.ts ?? e.timestamp ?? e.sessionStart?.at;
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0 && n < earliest) {
+      earliest = n;
+    }
+  }
+  return Number.isFinite(earliest) ? earliest : 0;
+}
+
+function isRetryableRenameError(err) {
+  const code = err?.code;
+  return code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
+}
+
+async function writeWhole(file, text) {
+  await _chatHistoryFs.promises.mkdir(_chatHistoryPath.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const handle = await _chatHistoryFs.promises.open(tmp, 'w');
+  try {
+    await handle.writeFile(String(text ?? ''), 'utf8');
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    try {
+      await _chatHistoryFs.promises.rename(tmp, file);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableRenameError(err) || attempt === 4) break;
+      await new Promise((r) => setTimeout(r, 40 * attempt));
+    }
+  }
+  try { await _chatHistoryFs.promises.rm(tmp, { force: true }); } catch {}
+  throw lastErr;
+}
+
+async function appendFileSynced(file, text) {
+  await _chatHistoryFs.promises.mkdir(_chatHistoryPath.dirname(file), { recursive: true });
+  const handle = await _chatHistoryFs.promises.open(file, 'a');
+  try {
+    await handle.writeFile(String(text ?? ''), 'utf8');
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+const _baseCreateChatHistory = createChatHistory;
+
+function createChatHistoryWithTranscripts(opts = {}) {
+  const base = _baseCreateChatHistory(opts);
+  const listeners = new Set();
+  if (typeof opts.onChange === 'function') listeners.add(opts.onChange);
+
+  const emitChange = (chatId, meta) => {
+    for (const fn of listeners) {
+      try { fn(chatId, meta); } catch {}
+    }
+  };
+
+  function addChangeListener(fn) {
+    if (typeof fn === 'function') listeners.add(fn);
+    return () => listeners.delete(fn);
+  }
+
+  function append(chatId, entries) {
+    const res = base.append(chatId, entries);
+    if (res?.ok !== false && isChatId(chatId)) emitChange(chatId, { type: 'append' });
+    return res;
+  }
+
+  function appendArchive(chatId, entries) {
+    const res = base.appendArchive(chatId, entries);
+    if (res?.ok !== false && isChatId(chatId)) emitChange(chatId, { type: 'archive' });
+    return res;
+  }
+
+  function clear(chatId, clearOpts = {}) {
+    const keepList = Array.isArray(clearOpts?.keepChats) ? clearOpts.keepChats.filter(isChatId) : [];
+    if (!chatId && keepList.length > 0) {
+      const keep = new Set(keepList);
+      let removedChats = 0;
+      for (const id of base.listChatIds()) {
+        if (keep.has(id)) continue;
+        const r = base.clear(id);
+        if (r?.ok !== false) removedChats += 1;
+      }
+      emitChange(null, { type: 'clear', cleared: true, keepChats: keepList });
+      return { ok: true, removedChats, legacy: false };
+    }
+    const res = base.clear(chatId);
+    if (res?.ok !== false) emitChange(chatId || null, { type: 'clear', cleared: true });
+    return res;
+  }
+
+  function importLegacy(chats) {
+    const res = base.importLegacy(chats);
+    if (res?.ok !== false) emitChange(null, { type: 'import-legacy' });
+    return res;
+  }
+
+  async function forEachOwnHistory(fn) {
+    if (typeof fn !== 'function') return;
+    for (const id of base.listChatIds()) {
+      await fn(id, base.readAll(id));
+    }
+  }
+
+  async function forEachHistory(fn) {
+    await forEachOwnHistory(fn);
+  }
+
+  return {
+    ...base,
+    getDir: () => opts.getDir(),
+    onChange: addChangeListener,
+    append,
+    appendHistory: append,
+    appendArchive,
+    readHistory: (chatId, readOpts) => base.read(chatId, readOpts),
+    clear,
+    clearHistory: clear,
+    importLegacy,
+    forEachOwnHistory,
+    forEachHistory,
+  };
+}
+
+module.exports = {
+  createChatHistory: createChatHistoryWithTranscripts,
+  isChatId,
+  chatStartedAt,
+  writeWhole,
+  appendFileSynced,
+};

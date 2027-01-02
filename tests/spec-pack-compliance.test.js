@@ -114,9 +114,9 @@ test('Spec Pack 7.2 & 8.1: Grounded chat search and speaker recognition confiden
     assert.equal(searchChatHistory(chatsPath, 'nonexistent-xyz').length, 0);
 
     // Speaker recognition: Unknown when not enrolled or below threshold, Matched when close
-    assert.equal(verifySpeakerSample({ enrolledProfile: null, sampleRms: 0.05 }).state, 'unknown');
-    assert.equal(verifySpeakerSample({ enrolledProfile: { rmsBaseline: 0.08 }, sampleRms: 0.02 }).state, 'unknown');
-    const matched = verifySpeakerSample({ enrolledProfile: { rmsBaseline: 0.08 }, sampleRms: 0.075 });
+    assert.equal(verifySpeakerSample({ enrolledProfile: null, embedding: [1, 0, 0, 0] }).state, 'unknown');
+    assert.equal(verifySpeakerSample({ enrolledProfile: { embedding: [1, 0, 0, 0] }, embedding: [0, 0, 1, 0] }).state, 'unknown');
+    const matched = verifySpeakerSample({ enrolledProfile: { embedding: [1, 0, 0, 0] }, embedding: [0.95, 0.1, 0, 0] });
     assert.equal(matched.state, 'matched');
     assert.equal(matched.recognized, true);
   } finally {

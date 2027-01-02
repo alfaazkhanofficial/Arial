@@ -421,3 +421,29 @@ export const RefreshCwIcon = (p: IconProps) => (
     <path d="M8 16H3v5" />
   </Svg>
 );
+
+export const PictureInPictureIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M8 4.5v5H3m-1-6 6 6m13 0V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-2" />
+    <rect width="10" height="7" x="12" y="13.5" rx="2" />
+  </Svg>
+);
+
+export const CalendarIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M8 2v4" />
+    <path d="M16 2v4" />
+    <rect width="18" height="18" x="3" y="4" rx="2" />
+    <path d="M3 10h18" />
+  </Svg>
+);
+
+export const RadioIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9" />
+    <path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5" />
+    <circle cx="12" cy="12" r="2" />
+    <path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5" />
+    <path d="M19.1 4.9C23 8.8 23 15.1 19.1 19" />
+  </Svg>
+);

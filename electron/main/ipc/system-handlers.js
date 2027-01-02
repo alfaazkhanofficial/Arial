@@ -767,6 +767,29 @@ function registerSystemHandlers(options = {}) {
   });
 
   ipcMain.handle('support-contact', async () => ({ community: 'https://www.youtube.com/@TezBuilds' }));
+  ipcMain.handle('submit-feedback', async (_event, payload = {}) => {
+    try {
+      const feedbackDir = path.join(app.getPath('userData'), 'feedback');
+      await fs.promises.mkdir(feedbackDir, { recursive: true });
+      const record = {
+        receivedAt: new Date().toISOString(),
+        appVersion: app.getVersion(),
+        platform: process.platform,
+        rating: payload?.rating ?? null,
+        category: String(payload?.category || 'general').slice(0, 64),
+        message: String(payload?.message || '').slice(0, 12000),
+        email: String(payload?.email || '').slice(0, 200),
+        name: String(payload?.name || '').slice(0, 200),
+        source: String(payload?.source || 'app').slice(0, 64),
+        transcript: String(payload?.transcript || '').slice(0, 6000),
+      };
+      const file = path.join(feedbackDir, `feedback-${Date.now()}.json`);
+      await fs.promises.writeFile(file, JSON.stringify(record, null, 2), 'utf8');
+      return { success: true, savedPath: file };
+    } catch (err) {
+      return { success: false, error: err?.message || 'Failed to save feedback.' };
+    }
+  });
   ipcMain.handle('onboarding:step', async (_event, step) => ({ success: true, step }));
 
   // Window Controls & Panels

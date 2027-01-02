@@ -35,23 +35,28 @@ function notePreview(n: NoteItem) {
 }
 
 function fmtRelTime(ts: number) {
-  const mins = Math.max(0, Math.round((Date.now() - ts) / 60000));
-  if (mins < 1) return 'Now';
-  if (mins < 60) return `${mins}m`;
-  const hrs = Math.round(mins / 60);
-  if (hrs < 24) return `${hrs}h`;
-  const days = Math.round(hrs / 24);
-  return days < 30 ? `${days}d` : new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const now = new Date();
+  const d = new Date(ts);
+  const dayMs = 86400000;
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const dStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diff = Math.round((todayStart - dStart) / dayMs);
+  if (diff <= 0) return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  if (diff === 1) return 'Yesterday';
+  if (diff < 7) return d.toLocaleDateString(undefined, { weekday: 'long' });
+  if (d.getFullYear() === now.getFullYear()) return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
 interface NotesPageProps {
   notes: NoteItem[];
+  offline?: boolean;
   onBack: () => void;
   onNewNote: () => void;
   onOpenNote: (n: NoteItem) => void;
 }
 
-export const NotesPage: React.FC<NotesPageProps> = ({ notes, onBack, onNewNote, onOpenNote }) => {
+export const NotesPage: React.FC<NotesPageProps> = ({ notes, offline = false, onBack, onNewNote, onOpenNote }) => {
   const [query, setQuery] = useState('');
 
   const filtered = useMemo(() => {
@@ -74,7 +79,9 @@ export const NotesPage: React.FC<NotesPageProps> = ({ notes, onBack, onNewNote, 
     const today: NoteItem[] = [];
     const yesterday: NoteItem[] = [];
     const week: NoteItem[] = [];
-    const older: NoteItem[] = [];
+    const month: NoteItem[] = [];
+    const monthly = new Map<string, { id: string; title: string; list: NoteItem[] }>();
+
     for (const n of filtered) {
       if (n.pinned) {
         pinned.push(n);
@@ -86,14 +93,24 @@ export const NotesPage: React.FC<NotesPageProps> = ({ notes, onBack, onNewNote, 
       if (diff === 0) today.push(n);
       else if (diff === 1) yesterday.push(n);
       else if (diff <= 7) week.push(n);
-      else older.push(n);
+      else if (diff <= 30) month.push(n);
+      else {
+        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        let grp = monthly.get(key);
+        if (!grp) {
+          grp = { id: key, title: d.toLocaleDateString('en-US', { month: 'long', year: 'numeric' }), list: [] };
+          monthly.set(key, grp);
+        }
+        grp.list.push(n);
+      }
     }
     return [
       { id: 'pinned', title: 'Pinned', list: pinned },
       { id: 'today', title: 'Today', list: today },
       { id: 'yesterday', title: 'Yesterday', list: yesterday },
       { id: 'week', title: 'Previous 7 days', list: week },
-      { id: 'older', title: 'Earlier', list: older },
+      { id: 'month', title: 'Previous 30 days', list: month },
+      ...monthly.values(),
     ].filter((g) => g.list.length > 0);
   }, [filtered]);
 
@@ -152,16 +169,13 @@ export const NotesPage: React.FC<NotesPageProps> = ({ notes, onBack, onNewNote, 
                         onClick={() => onOpenNote(n)}
                         className="flex w-full flex-col gap-1 rounded-2xl border border-white/[0.06] bg-white/[0.03] px-4 py-3.5 text-left transition-colors active:bg-white/[0.07]"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="flex min-w-0 items-center gap-1.5 text-[15px] font-semibold text-white/95">
-                            {n.pinned && <PinIcon size={12} className="shrink-0 text-j-cyan" />}
-                            <span className="truncate">{noteHeadline(n)}</span>
+                        <div className="flex items-baseline gap-2 text-[13px] leading-snug">
+                          <span className="shrink-0 font-medium text-j-text-secondary">{fmtRelTime(n.updated_at)}</span>
+                          <span className="line-clamp-2 min-w-0 flex-1 text-white/45">
+                            {notePreview(n) || <span className="italic text-white/25">No additional text</span>}
                           </span>
-                          <span className="shrink-0 text-[11.5px] text-white/35">{fmtRelTime(n.updated_at)}</span>
+                          {offline && <span className="shrink-0 text-[10.5px] text-amber-300/70">Local</span>}
                         </div>
-                        {notePreview(n) && (
-                          <p className="line-clamp-2 text-[13px] leading-snug text-white/50">{notePreview(n)}</p>
-                        )}
                       </button>
                     ))}
                   </div>

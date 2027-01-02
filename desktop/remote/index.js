@@ -95,8 +95,11 @@ class ArialRemoteCoordinator {
         try {
           const text = await runBrain({ text: `[Routine: ${r.name}]\n${r.prompt}`, attachments: [] });
           if (!text) return;
+          this.routines.recordRun(r.id, { status: 'done', text: String(text) });
+          const items = this.routines.list();
           for (const dev of this.pairing.listDevices()) {
             this.sendToDevice(dev.deviceId, 'automations.triggered', { id: r.id, name: r.name, text });
+            this.sendToDevice(dev.deviceId, 'automations.list', { items });
           }
           this.notifications.enqueueEvent({
             eventId: `routine:${r.id}:${Date.now()}`,
@@ -107,6 +110,11 @@ class ArialRemoteCoordinator {
             tag: `routine-${r.id}`,
           });
         } catch (err) {
+          this.routines.recordRun(r.id, { status: 'failed', error: String(err?.message || 'Routine execution failed') });
+          const items = this.routines.list();
+          for (const dev of this.pairing.listDevices()) {
+            this.sendToDevice(dev.deviceId, 'automations.list', { items });
+          }
           this.notifications.enqueueEvent({
             eventId: `routine-err:${r.id}:${Date.now()}`,
             eventType: 'task_failed',
@@ -303,7 +311,7 @@ class ArialRemoteCoordinator {
             ? "Listen carefully to the user's spoken audio and reply naturally."
             : 'Describe what I am showing you.');
         const convId = env.payload.conversationId || this.chat.createConversation(userText ? userText.slice(0, 48) : 'Voice Call').id;
-        this.chat.appendMessage(convId, 'user', userText || '[Voice / Photo on Call]');
+        this.chat.appendMessage(convId, 'user', userText || '[Voice / Photo on Call]', { spoken: true });
         let replyText = '';
         try {
           replyText = String(
@@ -316,8 +324,8 @@ class ArialRemoteCoordinator {
               onToolStatus: (label) => this.sendToDevice(deviceId, 'chat.tool_status', { conversationId: convId, label: String(label || '') }),
             }) || ''
           );
-          this.chat.appendMessage(convId, 'assistant', replyText);
-          this.sendToDevice(deviceId, 'chat.done', { conversationId: convId, text: replyText }, env.id);
+          this.chat.appendMessage(convId, 'assistant', replyText, { spoken: true });
+          this.sendToDevice(deviceId, 'chat.done', { conversationId: convId, text: replyText, spoken: true }, env.id);
           const tts = await this.synthesizeVoice(replyText).catch(() => null);
           this.sendToDevice(deviceId, 'call.audio', {
             conversationId: convId,
@@ -328,8 +336,8 @@ class ArialRemoteCoordinator {
           }, env.id);
         } catch (err) {
           const msg = err?.message || 'Voice turn failed';
-          this.chat.appendMessage(convId, 'assistant', msg);
-          this.sendToDevice(deviceId, 'chat.done', { conversationId: convId, text: msg }, env.id);
+          this.chat.appendMessage(convId, 'assistant', msg, { spoken: true });
+          this.sendToDevice(deviceId, 'chat.done', { conversationId: convId, text: msg, spoken: true }, env.id);
           const tts = await this.synthesizeVoice(msg).catch(() => null);
           this.sendToDevice(deviceId, 'call.audio', {
             conversationId: convId,
@@ -370,9 +378,16 @@ class ArialRemoteCoordinator {
         if (!target) return this.sendToDevice(deviceId, 'error', { code: 'not_found', message: 'Routine not found' }, env.id);
         this.runBrain({ text: `[Routine: ${target.name}]\n${target.prompt}`, attachments: [] })
           .then((text) => {
-            if (text) this.sendToDevice(deviceId, 'automations.triggered', { id: target.id, name: target.name, text }, env.id);
+            if (text) {
+              this.routines.recordRun(target.id, { status: 'done', text: String(text) });
+              this.sendToDevice(deviceId, 'automations.triggered', { id: target.id, name: target.name, text }, env.id);
+              this.sendToDevice(deviceId, 'automations.list', { items: this.routines.list() });
+            }
           })
-          .catch(() => {});
+          .catch((err) => {
+            this.routines.recordRun(target.id, { status: 'failed', error: String(err?.message || 'Routine failed') });
+            this.sendToDevice(deviceId, 'automations.list', { items: this.routines.list() });
+          });
         return null;
       }
       case 'confirm.response': this.permissions.resolveConfirmation(env.payload.confirmId, env.payload.approved, { spokenOnly: Boolean(env.payload.spokenOnly) }); return null;

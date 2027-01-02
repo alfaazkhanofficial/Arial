@@ -396,9 +396,9 @@ def wrap2(text: str, fnt, max_w: float) -> List[str]:
 
 # ---------------------------------------------------------------- Aura
 class Aura:
-    def __init__(self, sw: int, sh: int, S: float):
+    def __init__(self, sw: int, sh: int, S: float, x: int = 0, y: int = 0):
         self.sw, self.sh = sw, sh
-        self.win = LayeredWindow(sw, sh, 0, 0, click_through=True)
+        self.win = LayeredWindow(sw, sh, x, y, click_through=True)
         self.buf = np.zeros((sh, sw, 4), np.uint8)
         yy, xx = np.mgrid[0:sh, 0:sw].astype(np.float32)
         r = 18 * S
@@ -447,6 +447,15 @@ class Aura:
         self.lut_from = self.lut_cur.copy()
         self.lut_to = make_lut(PALETTES.get(tone, PALETTES["live"]))
         self.mix_t0 = now
+
+    def take_over(self, old: "Aura") -> None:
+        self.tone, self.lut_cur, self.lut_from, self.lut_to, self.mix_t0 = (
+            old.tone, old.lut_cur, old.lut_from, old.lut_to, old.mix_t0
+        )
+        self.table = self._table(self.lut_cur)
+        self.alpha, self.alpha_target, self.alpha_t0, self.alpha_from = (
+            old.alpha, old.alpha_target, old.alpha_t0, old.alpha_from
+        )
 
     def fade_to(self, target: float, now: float) -> None:
         if target != self.alpha_target:
@@ -535,7 +544,8 @@ class Comet:
 # ---------------------------------------------------------------- HUD
 DONE_LABEL = {
     "done": ("Done", "ok"), "failed": ("Couldn't finish", "bad"), "error": ("Error", "bad"),
-    "stopped": ("Stopped", "warn"), "interrupted": ("Paused", "warn"), "max_steps": ("Step limit", "warn"),
+    "stopped": ("Stopped", "warn"), "interrupted": ("Paused", "warn"),
+    "max_steps": ("Paused for safety", "warn"), "limit": ("Usage limit reached", "warn"),
 }
 SOURCE_LABEL = {"voice": "via Voice", "hermes": "via Hermes"}
 MAX_ROWS = 8        # details panel mein itne aakhri steps
@@ -605,6 +615,8 @@ def monitor_icon(px: int, color: Tuple[int, int, int], ss: int = 4) -> Tuple[Ima
 class Hud:
     def __init__(self, sw: int, S: float, emit):
         self.S, self.sw, self.emit = S, sw, emit
+        self.ox = 0
+        self.oy = 0
         self.W = int(500 * S)
         self.WW = int(self.W + 80 * S)
         self.WH = int(660 * S)          # bitmap ki zyada se zyada unchai; flush utna hi jitna content
@@ -661,6 +673,12 @@ class Hud:
             elif now - self._away_t0 > self.HOVER_GRACE_S:
                 self._away_t0 = -1.0
                 self.set_expanded(False)
+
+    def place(self, left: int, top: int, width: int) -> None:
+        if (self.ox, self.oy, self.sw) == (left, top, width):
+            return
+        self.ox, self.oy, self.sw = left, top, width
+        self.dirty = True
 
     # ── state ─────────────────────────────────────────────────────────────
     def set_expanded(self, value: bool) -> None:
@@ -936,7 +954,7 @@ class Hud:
         self.static = img
         self.dirty = False
         # Window aaram ki halat mein y=0 par hoti hai (enter animation ke baad).
-        wx, wy = (self.sw - self.WW) // 2, 0
+        wx, wy = self.ox + (self.sw - self.WW) // 2, self.oy
         pl = self.layout["panel_local"]
         self.emit("layout", pill=[wx + px, wy + py, W, H],
                   panel=[wx + pl[0], wy + pl[1], pl[2], pl[3]] if pl else None)
@@ -1064,7 +1082,7 @@ class Hud:
         yoff = int(-28 * S * (1 - k))
         self.win.set_array(premul(img))
         self.win.show()
-        self.win.flush(alpha=int(255 * alpha), x=(self.sw - self.WW) // 2, y=yoff, h=img.height)
+        self.win.flush(alpha=int(255 * alpha), x=self.ox + (self.sw - self.WW) // 2, y=self.oy + yoff, h=img.height)
         return img
 
 
@@ -1081,6 +1099,8 @@ class OverlayApp:
         self.aura = Aura(self.sw, self.sh, self.S)
         self.comet = Comet(self.S)
         self.hud = Hud(self.sw, self.S, self.emit)
+        self.main_area = (0, 0, self.sw, self.sh)
+        self.area = self.main_area
         self.state: Dict[str, Any] = {"phase": "idle"}
         self.running = True
         # Hook ka callback sirf queue mein ek ishara daalta hai — asal kaam
@@ -1106,6 +1126,33 @@ class OverlayApp:
             self._esc_armed_at = now
         self.hud.set_esc_stop(self.esc.arm())
 
+    @staticmethod
+    def _valid_area(value: Any) -> Optional[Tuple[int, int, int, int]]:
+        if not isinstance(value, (list, tuple)) or len(value) != 4:
+            return None
+        try:
+            left, top, width, height = (int(v) for v in value)
+        except (TypeError, ValueError):
+            return None
+        if width < 200 or height < 200 or width > 20000 or height > 20000 or abs(left) > 50000 or abs(top) > 50000:
+            return None
+        return (left, top, width, height)
+
+    def _place(self, area: Tuple[int, int, int, int]) -> None:
+        if area == self.area:
+            return
+        left, top, width, height = area
+        try:
+            aura = Aura(width, height, self.S, left, top)
+        except Exception:  # noqa: BLE001
+            log.error("aura move: %s", traceback.format_exc())
+            return
+        aura.take_over(self.aura)
+        old, self.aura = self.aura, aura
+        old.win.destroy()
+        self.hud.place(left, top, width)
+        self.area = area
+
     def emit(self, event: str, **fields: Any) -> None:
         with self._out_lock:
             sys.stdout.write(json.dumps({"event": event, **fields}, ensure_ascii=False) + "\n")
@@ -1129,6 +1176,8 @@ class OverlayApp:
             self.state = s
             ph = s.get("phase", "idle")
             live = ph in ("starting", "running", "stopping")
+            if ph != "idle":
+                self._place(self._valid_area(s.get("area")) or self.main_area)
             # Pehle hook, phir tasveer — ishara usi frame mein sach bole.
             self._guard(live, now)
             self.hud.set_state(s, now)
@@ -1176,7 +1225,7 @@ class OverlayApp:
             bg.alpha_composite(aura)
             hud = self.hud.frame(now)
             if hud is not None:
-                bg.alpha_composite(hud, ((self.sw - self.hud.WW) // 2, 0))
+                bg.alpha_composite(hud, ((self.hud.sw - self.hud.WW) // 2, 0))
             bg.convert("RGB").save(path)
             self.emit("snapshot", path=path)
         except Exception as err:  # noqa: BLE001

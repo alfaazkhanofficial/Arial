@@ -49,12 +49,39 @@ class RemoteRoutinesStore {
       status: item.status === 'paused' ? 'paused' : 'active',
       templateId: item.templateId ? String(item.templateId) : 'custom',
       lastRunAt: item.lastRunAt || null,
+      lastError: item.lastError ? String(item.lastError).slice(0, 400) : null,
+      runCount: Number.isFinite(Number(item.runCount)) ? Math.max(0, Number(item.runCount)) : 0,
+      runs: Array.isArray(item.runs) ? item.runs.slice(0, 15) : [],
     };
     const idx = list.findIndex((x) => x.id === clean.id);
-    if (idx >= 0) list[idx] = clean;
-    else list.unshift(clean);
+    if (idx >= 0) {
+      const prev = list[idx];
+      if (!Array.isArray(item.runs) && Array.isArray(prev.runs)) clean.runs = prev.runs.slice(0, 15);
+      if (!Number.isFinite(Number(item.runCount)) && Number.isFinite(Number(prev.runCount))) clean.runCount = prev.runCount;
+      list[idx] = clean;
+    } else list.unshift(clean);
     this._writeAll(list);
     return clean;
+  }
+
+  recordRun(id, { status = 'done', text = '', error = null, at = Date.now() } = {}) {
+    const list = this._readAll();
+    const target = list.find((x) => x.id === String(id));
+    if (!target) return null;
+    const prevRuns = Array.isArray(target.runs) ? target.runs : [];
+    const entry = {
+      id: `${at}-${Math.random().toString(36).slice(2, 8)}`,
+      at: Number(at) || Date.now(),
+      status: status === 'failed' ? 'failed' : 'done',
+      text: String(text || '').slice(0, 6000),
+      error: error ? String(error).slice(0, 400) : null,
+    };
+    target.lastRunAt = entry.at;
+    target.lastError = entry.error;
+    target.runCount = (Number(target.runCount) || 0) + 1;
+    target.runs = [entry, ...prevRuns].slice(0, 15);
+    this._writeAll(list);
+    return target;
   }
 
   remove(id) {

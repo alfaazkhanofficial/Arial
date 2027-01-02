@@ -13,10 +13,20 @@ import {
 import { MAX_FILE_BYTES, prepareCameraPhoto, sendFileInChunks, sha256Hex } from './lib/webrtc';
 import {
   disablePushNotifications,
+  enablePushNotifications,
   fetchNotifications,
+  getNotificationSupportState,
   markNotificationsRead,
   parseNotificationRoute,
 } from './lib/push';
+import {
+  canUseCallPip,
+  isCallPipActive,
+  setCallPipMuted,
+  startCallPip,
+  stopCallPip,
+  subscribeCallPip,
+} from './lib/callPip';
 import {
   AudioRoute,
   BeforeInstallPromptEvent,
@@ -44,9 +54,12 @@ import {
   ConfirmActionModal,
   HowCallsWorkSheet,
   MemorySheet,
+  ReachIncomingSheet,
+  ReachPromptBanner,
   SettingsDialog,
   Sidebar,
   UndoToast,
+  UpdateModal,
 } from './components/Sheets';
 import { BellIcon } from './components/NotificationIcons';
 import {
@@ -63,6 +76,9 @@ import {
 
 const DEFAULT_RELAY =
   (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_RELAY_URL || window.location.origin;
+const REACH_ASKED_KEY = 'arial-reach-asked:v1';
+const BLOCKED_EXTS = new Set(['exe', 'msi', 'bat', 'cmd', 'ps1', 'vbs', 'vbe', 'jse', 'js', 'sh', 'apk', 'com', 'scr', 'reg', 'dll', 'sys', 'jar']);
+const BOOT_TIME_MS = Date.now();
 
 function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -173,6 +189,37 @@ export default function App() {
   const [notifsError, setNotifsError] = useState<string | null>(null);
   const [isOffline, setIsOffline] = useState(() => (typeof navigator !== 'undefined' ? !navigator.onLine : false));
 
+  // Stonic-parity PWA update, PiP & Reach prompt states
+  const [swUpdateReady, setSwUpdateReady] = useState(false);
+  const [swUpdating, setSwUpdating] = useState(false);
+  const [swDismissed, setSwDismissed] = useState(false);
+  const [pipActive, setPipActive] = useState(() => isCallPipActive());
+  const [reachPromptOpen, setReachPromptOpen] = useState(false);
+  const [reachPromptBusy, setReachPromptBusy] = useState(false);
+  const [reachPromptErr, setReachPromptErr] = useState<string | null>(null);
+  const [reachIncoming, setReachIncoming] = useState<{ title: string; body: string; at: number } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get('reach') !== '1') return null;
+      return {
+        title: sp.get('n') || 'ARIAL',
+        body: sp.get('m') || '',
+        at: Number(sp.get('t')) || Date.now(),
+      };
+    } catch {
+      return null;
+    }
+  });
+  const swRegRef = useRef<ServiceWorkerRegistration | null>(null);
+  const userTouchedRef = useRef(false);
+  const mutedStateRef = useRef(false);
+  const callStateRef = useRef<OrbState>('idle');
+  const audioLevelRef = useRef(0);
+  const callSecondsRef = useRef(0);
+  const charNameRef = useRef('ARIAL');
+  const confirmReqRef = useRef<ConfirmRequest | null>(null);
+
   const wsRef = useRef<WebSocket | null>(null);
   const ctrlRef = useRef<RTCDataChannel | null>(null);
   const filesRef = useRef<RTCDataChannel | null>(null);
@@ -219,6 +266,115 @@ export default function App() {
   const relayBase = (pairedPc?.relayUrl || DEFAULT_RELAY).replace(/\/$/, '');
   const hologramSrc = `${relayBase}/hologram/${look}.mp4`;
 
+  charNameRef.current = charName;
+  mutedStateRef.current = muted;
+  callStateRef.current = callState;
+  audioLevelRef.current = audioLevel;
+  callSecondsRef.current = callSeconds;
+  confirmReqRef.current = confirmReq;
+
+  useEffect(() => subscribeCallPip(() => setPipActive(isCallPipActive())), []);
+
+  const applySwUpdate = useCallback(() => {
+    setSwUpdating(true);
+    window.setTimeout(() => window.location.reload(), 4000);
+    const waiting = swRegRef.current?.waiting;
+    if (waiting) {
+      try { waiting.postMessage({ type: 'SKIP_WAITING' }); return; } catch {}
+    }
+    window.location.reload();
+  }, []);
+
+  const checkSwUpdate = useCallback(async () => {
+    try {
+      await swRegRef.current?.update?.();
+      if (swRegRef.current?.waiting) {
+        setSwDismissed(false);
+        setSwUpdateReady(true);
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+    const onTouch = () => { userTouchedRef.current = true; };
+    window.addEventListener('pointerdown', onTouch, { once: true, capture: true });
+    let reloading = false;
+    const onCtrlChange = () => {
+      if (reloading) return;
+      reloading = true;
+      window.location.reload();
+    };
+    navigator.serviceWorker.addEventListener('controllerchange', onCtrlChange);
+
+    const handleWaiting = () => {
+      const quickSilent =
+        Date.now() - BOOT_TIME_MS < 15_000 &&
+        !userTouchedRef.current &&
+        !inCallRef.current &&
+        !window.location.search.includes('reach=');
+      if (quickSilent) {
+        applySwUpdate();
+      } else {
+        setSwUpdateReady(true);
+      }
+    };
+
+    navigator.serviceWorker
+      .register('/sw.js')
+      .then((reg) => {
+        swRegRef.current = reg;
+        if (reg.waiting) handleWaiting();
+        reg.addEventListener('updatefound', () => {
+          const nw = reg.installing;
+          if (!nw) return;
+          nw.addEventListener('statechange', () => {
+            if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+              handleWaiting();
+            }
+          });
+        });
+      })
+      .catch(() => {});
+
+    const interval = window.setInterval(() => {
+      if (navigator.onLine !== false) swRegRef.current?.update?.().catch(() => {});
+    }, 30 * 60_000);
+    const onVis = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine !== false) {
+        swRegRef.current?.update?.().catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+
+    return () => {
+      window.removeEventListener('pointerdown', onTouch, true);
+      navigator.serviceWorker.removeEventListener('controllerchange', onCtrlChange);
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [applySwUpdate]);
+
+  useEffect(() => {
+    const sup = getNotificationSupportState();
+    let asked = false;
+    try { asked = window.localStorage.getItem(REACH_ASKED_KEY) === '1'; } catch {}
+    const eligible =
+      !asked &&
+      pcOnline &&
+      !inCall &&
+      !welcomeOpen &&
+      !reachIncoming &&
+      sup.supported &&
+      sup.permission === 'default';
+    if (!eligible) {
+      if (!reachPromptBusy) setReachPromptOpen(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setReachPromptOpen(true), 6000);
+    return () => window.clearTimeout(timer);
+  }, [pcOnline, inCall, welcomeOpen, reachIncoming, reachPromptBusy, notifStatus]);
+
   const loadNotifications = useCallback(async (record: PairedPcRecord | null) => {
     if (!record) return;
     setNotifsLoading(true);
@@ -253,10 +409,18 @@ export default function App() {
       const data = ev.data;
       if (!data || typeof data !== 'object') return;
       if (data.type === 'arial-notification-open') {
-        const parsed = parseNotificationRoute(data.route, 'notifications');
-        setSidebarOpen(false);
-        setSettingsOpen(false);
-        setPage(parsed.page);
+        if (String(data.route || '').includes('reach=1')) {
+          setReachIncoming({
+            title: String(data.title || 'ARIAL'),
+            body: String(data.body || ''),
+            at: Number(data.at) || Date.now(),
+          });
+        } else {
+          const parsed = parseNotificationRoute(data.route, 'notifications');
+          setSidebarOpen(false);
+          setSettingsOpen(false);
+          setPage(parsed.page);
+        }
         if (data.eventId && pairedPc) {
           markNotificationsRead(pairedPc, [String(data.eventId)]).catch(() => {});
           setNotifications((prev) =>
@@ -425,12 +589,13 @@ export default function App() {
         const next =
           last?.role === 'assistant' && last.streaming
             ? [...prev.slice(0, -1), { ...last, text: last.text + delta }]
-            : [...prev, { id: env.id, role: 'assistant' as const, text: delta, streaming: true }];
+            : [...prev, { id: env.id, role: 'assistant' as const, text: delta, streaming: true, ts: Date.now() }];
         idbSet('last_chat', next.map((m) => ({ ...m, streaming: false }))).catch(() => {});
         return next;
       });
     } else if (env.type === 'chat.done') {
       const fullText = String(env.payload.text || '');
+      const spoken = Boolean(env.payload.spoken || inCallRef.current);
       setToolStatus('');
       setAudioLevel(0.15);
       if (!inCallRef.current) {
@@ -440,9 +605,9 @@ export default function App() {
         const last = prev[prev.length - 1];
         const next =
           last?.role === 'assistant' && last.streaming
-            ? [...prev.slice(0, -1), { ...last, text: fullText || last.text, streaming: false }]
+            ? [...prev.slice(0, -1), { ...last, text: fullText || last.text, streaming: false, ts: last.ts || Date.now(), spoken: last.spoken || spoken }]
             : fullText
-              ? [...prev, { id: env.id, role: 'assistant' as const, text: fullText, streaming: false }]
+              ? [...prev, { id: env.id, role: 'assistant' as const, text: fullText, streaming: false, ts: Date.now(), spoken }]
               : prev;
         idbSet('last_chat', next).catch(() => {});
         return next;
@@ -699,6 +864,7 @@ export default function App() {
     inCallRef.current = false;
     aiSpeakingRef.current = false;
     discardNextRecordingRef.current = true;
+    stopCallPip();
     if (unmuteEchoTimerRef.current) {
       clearTimeout(unmuteEchoTimerRef.current);
       unmuteEchoTimerRef.current = null;
@@ -1018,6 +1184,7 @@ export default function App() {
   }
 
   function endCall() {
+    stopCallPip();
     stopCallVoicePipeline();
     sendCtrl('call.end');
     setInCall(false);
@@ -1025,16 +1192,66 @@ export default function App() {
     setAudioLevel(0);
   }
 
-  async function uploadFileToPc(file: File, isCamera = false): Promise<{ base64?: string; mime: string; name: string }> {
-    if (file.size > MAX_FILE_BYTES) throw new Error('Files can be up to 50 MB');
+  function toggleCallMute() {
+    const next = !mutedStateRef.current;
+    mutedRef.current = next;
+    micStreamRef.current?.getAudioTracks().forEach((t) => { t.enabled = !next; });
+    if (next) {
+      try { speechRecRef.current?.abort?.(); } catch {}
+    } else if (!aiSpeakingRef.current) {
+      startSpeechRecognitionLoop(() => {});
+    }
+    setMuted(next);
+    setCallPipMuted(next);
+    sendCtrl('call.mute', { muted: next });
+    setCallState(next ? 'muted' : 'live');
+  }
+
+  async function handleMinimizePip() {
+    await startCallPip({
+      getFrame: () => ({
+        name: charNameRef.current,
+        state: confirmReqRef.current
+          ? 'asking'
+          : mutedStateRef.current
+            ? 'muted'
+            : callStateRef.current === 'connecting'
+              ? 'linking'
+              : callStateRef.current === 'thinking'
+                ? 'thinking'
+                : callStateRef.current === 'speaking'
+                  ? 'speaking'
+                  : 'listening',
+        elapsedSeconds: callSecondsRef.current,
+        muted: mutedStateRef.current,
+        audioLevel: audioLevelRef.current,
+      }),
+      onToggleMute: toggleCallMute,
+      onHangup: endCall,
+    });
+  }
+
+  async function uploadFileToPc(
+    file: File,
+    isCamera = false,
+    onProgress?: (pct: number) => void
+  ): Promise<{ base64?: string; mime: string; name: string }> {
+    if (file.size === 0) throw new Error(`"${file.name}" is empty.`);
+    if (file.size > MAX_FILE_BYTES) throw new Error(`"${file.name}" exceeds 50 MB limit.`);
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    if (BLOCKED_EXTS.has(ext)) {
+      throw new Error(`"${file.name}" cannot be sent — programs and scripts are not allowed.`);
+    }
+    onProgress?.(15);
     const prepared = isCamera ? await prepareCameraPhoto(file) : { blob: file, name: file.name, mime: file.type || 'application/octet-stream' };
+    onProgress?.(35);
     const buf = await prepared.blob.arrayBuffer();
     const sha = await sha256Hex(buf);
     const transferId = crypto.randomUUID();
     sendCtrl('file.offer', { transferId, name: prepared.name, size: buf.byteLength, mime: prepared.mime, sha256: sha });
     if (filesRef.current?.readyState === 'open') {
       const ctrl = new AbortController();
-      await sendFileInChunks(filesRef.current, transferId, buf, () => {}, ctrl.signal);
+      await sendFileInChunks(filesRef.current, transferId, buf, (pct) => onProgress?.(35 + Math.round(pct * 0.6)), ctrl.signal);
       sendCtrl('file.complete', { transferId, sha256: sha });
     } else if (wsRef.current?.readyState === WebSocket.OPEN) {
       const bytes = new Uint8Array(buf);
@@ -1045,13 +1262,16 @@ export default function App() {
         let bin = '';
         for (let j = 0; j < slice.length; j++) bin += String.fromCharCode(slice[j]);
         wsRef.current.send(JSON.stringify({ type: 'relay.file_chunk', transferId, seq: seq++, data: btoa(bin) }));
+        onProgress?.(35 + Math.round(((off + slice.length) / bytes.length) * 60));
       }
       sendCtrl('file.complete', { transferId, sha256: sha });
     }
+    onProgress?.(98);
     let base64: string | undefined;
     if (prepared.mime.startsWith('image/') && buf.byteLength <= 4 * 1024 * 1024) {
       base64 = await blobToBase64(prepared.blob);
     }
+    onProgress?.(100);
     return { base64, mime: prepared.mime, name: prepared.name };
   }
 
@@ -1085,10 +1305,37 @@ export default function App() {
   }
 
   async function handleAddAttachments(files: FileList, kind: 'image' | 'document') {
+    const remainingSlots = Math.max(0, 6 - pendingAttachments.length);
+    if (remainingSlots === 0) {
+      setStatusError('You can send up to 6 photos or files at a time.');
+      return;
+    }
+    const list = Array.from(files);
+    if (list.length > remainingSlots) {
+      setStatusError('Only 6 photos or files at a time — the rest were skipped.');
+    }
     const added: PendingAttachment[] = [];
-    for (const file of Array.from(files)) {
+    for (const file of list.slice(0, remainingSlots)) {
+      const ext = file.name.split('.').pop()?.toLowerCase() || '';
+      if (file.size === 0) {
+        added.push({
+          id: crypto.randomUUID(),
+          file,
+          name: file.name,
+          kind,
+          mime: file.type || 'application/octet-stream',
+          state: 'failed',
+          progress: 0,
+          error: 'Empty file',
+        });
+        continue;
+      }
+      if (BLOCKED_EXTS.has(ext)) {
+        setStatusError(`"${file.name}" cannot be sent — programs and scripts are not allowed.`);
+        continue;
+      }
       if (file.size > MAX_FILE_BYTES) {
-        setStatusError(`${file.name} exceeds 50 MB limit`);
+        setStatusError(`"${file.name}" exceeds 50 MB limit.`);
         continue;
       }
       added.push({
@@ -1105,20 +1352,35 @@ export default function App() {
     setPendingAttachments((prev) => [...prev, ...added].slice(0, 6));
   }
 
+  async function retryAttachment(id: string) {
+    const att = pendingAttachments.find((a) => a.id === id);
+    if (!att) return;
+    setPendingAttachments((prev) => prev.map((x) => (x.id === id ? { ...x, state: 'ready', progress: 0, error: undefined } : x)));
+  }
+
   async function handleSendChat(txt: string, files: PendingAttachment[]) {
     const uploadedAttachments: Array<{ mime: string; base64?: string; name: string }> = [];
+    let anyFailed = false;
     for (const att of files) {
       setPendingAttachments((prev) =>
-        prev.map((x) => (x.id === att.id ? { ...x, state: 'uploading', progress: 45 } : x))
+        prev.map((x) => (x.id === att.id ? { ...x, state: 'uploading', progress: 10, error: undefined } : x))
       );
       try {
-        const res = await uploadFileToPc(att.file, att.kind === 'image');
+        const res = await uploadFileToPc(att.file, att.kind === 'image', (pct) => {
+          setPendingAttachments((prev) => prev.map((x) => (x.id === att.id ? { ...x, state: 'uploading', progress: pct } : x)));
+        });
         uploadedAttachments.push(res);
       } catch (e) {
-        setStatusError(e instanceof Error ? e.message : 'File send failed');
+        anyFailed = true;
+        const msg = e instanceof Error ? e.message : 'File send failed';
+        setStatusError(msg);
+        setPendingAttachments((prev) =>
+          prev.map((x) => (x.id === att.id ? { ...x, state: 'failed', progress: 0, error: msg } : x))
+        );
       }
     }
-    setPendingAttachments([]);
+    setPendingAttachments((prev) => prev.filter((x) => x.state === 'failed'));
+    if (anyFailed && !txt && uploadedAttachments.length === 0) return;
 
     const displayText = txt || (uploadedAttachments.length ? `Sent ${uploadedAttachments.map((a) => a.name).join(', ')}` : '');
     setMessages((prev) => {
@@ -1129,6 +1391,7 @@ export default function App() {
           role: 'user' as const,
           text: displayText,
           attachmentNames: uploadedAttachments.map((a) => a.name),
+          ts: Date.now(),
         },
       ];
       idbSet('last_chat', next).catch(() => {});
@@ -1497,6 +1760,7 @@ export default function App() {
           charName={charName}
           pcOnline={pcOnline}
           toolStatus={toolStatus}
+          askingReason={confirmReq ? `${confirmReq.action}: ${confirmReq.target}` : null}
           messages={messages}
           historyItems={historyItems}
           pendingAttachments={pendingAttachments}
@@ -1508,8 +1772,10 @@ export default function App() {
           }}
           onLoadHistory={(id) => sendCtrl('history.get', { conversationId: id })}
           onSendMessage={handleSendChat}
+          onStopGenerating={() => sendCtrl('chat.stop', {})}
           onAddAttachments={handleAddAttachments}
           onRemoveAttachment={(id) => setPendingAttachments((p) => p.filter((x) => x.id !== id))}
+          onRetryAttachment={retryAttachment}
         />
       )}
 
@@ -1527,6 +1793,7 @@ export default function App() {
       {page === 'notes' && (
         <NotesPage
           notes={notes}
+          offline={!pcOnline || isOffline}
           onBack={() => setPage('home')}
           onNewNote={() => {
             setEditingNote({
@@ -1620,19 +1887,11 @@ export default function App() {
         callSeconds={callSeconds}
         hologramSrc={hologramSrc}
         avatarEnabled={avatarOn}
-        onToggleMute={() => {
-          const next = !muted;
-          mutedRef.current = next;
-          micStreamRef.current?.getAudioTracks().forEach((t) => { t.enabled = !next; });
-          if (next) {
-            try { speechRecRef.current?.abort?.(); } catch {}
-          } else if (!aiSpeakingRef.current) {
-            startSpeechRecognitionLoop(() => {});
-          }
-          setMuted(next);
-          sendCtrl('call.mute', { muted: next });
-          setCallState(next ? 'muted' : 'live');
-        }}
+        canMinimize={canUseCallPip()}
+        pipActive={pipActive}
+        askingReason={confirmReq ? `${confirmReq.action}: ${confirmReq.target}` : null}
+        onMinimizePip={handleMinimizePip}
+        onToggleMute={toggleCallMute}
         onSelectAudioRoute={setAudioRoute}
         onEndCall={endCall}
         onCallAgain={() => startCall(false)}
@@ -1694,6 +1953,9 @@ export default function App() {
         look={look}
         avatarOn={avatarOn}
         notifStatus={notifStatus}
+        swUpdateReady={swUpdateReady}
+        onApplySwUpdate={applySwUpdate}
+        onCheckSwUpdate={checkSwUpdate}
         onSelectChar={(id) => {
           setActiveCharId(id);
           idbSet('char_cache', { characters, activeCharId: id, look }).catch(() => {});
@@ -1748,6 +2010,59 @@ export default function App() {
           setUndoToast(null);
         }}
         onDismiss={() => setUndoToast(null)}
+      />
+
+      <ReachPromptBanner
+        open={reachPromptOpen}
+        charName={charName}
+        busy={reachPromptBusy}
+        error={reachPromptErr}
+        onEnable={async () => {
+          if (!pairedPc) return;
+          setReachPromptBusy(true);
+          setReachPromptErr(null);
+          try {
+            const res = await enablePushNotifications(pairedPc);
+            setNotifStatus(res.permission);
+            if (res.ok || res.permission === 'denied') {
+              try { window.localStorage.setItem(REACH_ASKED_KEY, '1'); } catch {}
+              setReachPromptOpen(false);
+              if (res.ok) loadNotifications(pairedPc);
+            } else if (res.error) {
+              setReachPromptErr(res.error);
+            }
+          } catch (e) {
+            setReachPromptErr(e instanceof Error ? e.message : 'Could not enable notifications.');
+          } finally {
+            setReachPromptBusy(false);
+          }
+        }}
+        onDismiss={() => {
+          try { window.localStorage.setItem(REACH_ASKED_KEY, '1'); } catch {}
+          setReachPromptOpen(false);
+        }}
+      />
+
+      <ReachIncomingSheet
+        data={reachIncoming}
+        charName={charName}
+        pcOnline={pcOnline}
+        onCall={() => {
+          setReachIncoming(null);
+          if (pcOnline) startCall(false);
+        }}
+        onOpenNotifications={() => {
+          setReachIncoming(null);
+          setPage('notifications');
+        }}
+        onDismiss={() => setReachIncoming(null)}
+      />
+
+      <UpdateModal
+        open={swUpdateReady && !swDismissed && !inCall && !reachIncoming}
+        updating={swUpdating}
+        onUpdate={applySwUpdate}
+        onLater={() => setSwDismissed(true)}
       />
 
       <WelcomeOverlay

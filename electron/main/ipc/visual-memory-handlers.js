@@ -1,14 +1,21 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, nativeImage, shell } = require('electron');
 const { createVisualMemoryService } = require('../../services/visual-memory');
 
 let _service = null;
 
-function getService() {
+function getService({ getFileMemoryService } = {}) {
   if (!_service) {
+    let fileMemory = null;
+    try {
+      const fmSvc = typeof getFileMemoryService === 'function' ? getFileMemoryService() : null;
+      fileMemory = fmSvc?.store || fmSvc?._store || null;
+    } catch {}
     _service = createVisualMemoryService({
       userDataDir: app.getPath('userData'),
+      fileMemory,
+      nativeImage,
       openExternalPath: (target) => shell.openPath(target),
       broadcast: (channel, payload) => {
         for (const win of BrowserWindow.getAllWindows()) {
@@ -20,8 +27,8 @@ function getService() {
   return _service;
 }
 
-function registerVisualMemoryHandlers({ getVisualMemoryService } = {}) {
-  const resolveService = () => (typeof getVisualMemoryService === 'function' && getVisualMemoryService()) || getService();
+function registerVisualMemoryHandlers({ getVisualMemoryService, getFileMemoryService } = {}) {
+  const resolveService = () => (typeof getVisualMemoryService === 'function' && getVisualMemoryService()) || getService({ getFileMemoryService });
   const handle = (channel, fn) => {
     try { ipcMain.removeHandler(channel); } catch {}
     ipcMain.handle(channel, fn);

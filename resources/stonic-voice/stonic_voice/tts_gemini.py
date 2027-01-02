@@ -750,6 +750,10 @@ class ExpressiveSpeech:
             self._standard = self._make_standard()
         return self._standard
 
+    @property
+    def measures_network(self) -> bool:
+        return not self._on_standard if hasattr(self, "_on_standard") else self._standard is None
+
     async def check(self) -> None:
         await self._key.check()
         # Pichhli session mein din ki hadd lag chuki (engine yaad rakhta hai): Standard abhi garam karo.
@@ -794,6 +798,120 @@ class ExpressiveSpeech:
             await self._standard.close()
 
 
+# ── NetMeter & LoopWatch ──────────────────────────────────────────────────────
+
+
+NET_GAP_SECS = 0.12
+NET_WINDOW_SECS = 30.0
+NET_WEAK_GAPS, NET_WEAK_LONGEST_SECS = (2, 0.25)
+NET_POOR_GAPS, NET_POOR_TOTAL_SECS, NET_POOR_LONGEST_SECS = (4, 1.2, 0.8)
+LOOP_TICK_SECS = 0.1
+LOOP_STALL_SECS = 0.08
+
+
+class NetMeter:
+    """Tracks inter-chunk audio gaps across a sliding 30s window to surface net quality."""
+
+    def __init__(self, notify: Callable[[dict[str, Any]], Awaitable[Any]] | None = None, *, now: Callable[[], float] = time.monotonic):
+        self._notify = notify
+        self._now = now
+        self._gaps: deque[tuple[float, float]] = deque()
+        self.level = "good"
+        self._timer: asyncio.TimerHandle | None = None
+        self._sending: set[asyncio.Task] = set()
+
+    def gap(self, secs: float) -> None:
+        self._gaps.append((self._now(), secs))
+        self.recheck()
+
+    def level_now(self) -> str:
+        now = self._now()
+        while self._gaps and now - self._gaps[0][0] > NET_WINDOW_SECS:
+            self._gaps.popleft()
+        if not self._gaps:
+            return "good"
+        count = len(self._gaps)
+        total = sum(secs for _, secs in self._gaps)
+        longest = max(secs for _, secs in self._gaps)
+        if count >= NET_POOR_GAPS or total >= NET_POOR_TOTAL_SECS or longest >= NET_POOR_LONGEST_SECS:
+            return "poor"
+        if count >= NET_WEAK_GAPS or longest >= NET_WEAK_LONGEST_SECS:
+            return "weak"
+        return "good"
+
+    def recheck(self) -> None:
+        level = self.level_now()
+        if level != self.level:
+            logger.info(f"Net ka haal: {self.level} -> {level} ({len(self._gaps)} rukawat, {NET_WINDOW_SECS} s mein)")
+            self.level = level
+            self._send({"type": "stonic-net", "level": level})
+        self._schedule()
+
+    def _schedule(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if not self._gaps:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        delay = max(0.05, self._gaps[0][0] + NET_WINDOW_SECS - self._now())
+        self._timer = loop.call_later(delay, self.recheck)
+
+    def _send(self, data: dict[str, Any]) -> None:
+        if self._notify is None:
+            return
+        try:
+            task = asyncio.get_running_loop().create_task(self._deliver(data))
+        except RuntimeError:
+            return
+        self._sending.add(task)
+        task.add_done_callback(self._sending.discard)
+
+    async def _deliver(self, data: dict[str, Any]) -> None:
+        try:
+            await self._notify(data)
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"Net ka haal app ko nahi gaya: {error}")
+
+    def close(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+
+class LoopWatch:
+    """Detects local event-loop stalls so GC/CPU pauses aren't blamed on network quality."""
+
+    def __init__(self, *, now: Callable[[], float] = time.monotonic, tick: float = LOOP_TICK_SECS):
+        self._now = now
+        self._tick = tick
+        self._last_tick = now()
+        self._stall_end = float("-inf")
+
+    async def run(self) -> None:
+        while True:
+            before = self._now()
+            await asyncio.sleep(self._tick)
+            self.woke(before)
+
+    def woke(self, slept_at: float) -> None:
+        now = self._now()
+        if now - slept_at - self._tick > LOOP_STALL_SECS:
+            self._stall_end = now
+        self._last_tick = now
+
+    def stalled_since(self, since: float) -> bool:
+        overdue = (self._now() - self._last_tick) > (self._tick + LOOP_STALL_SECS)
+        return overdue or self._stall_end >= since
+
+
+START_CUSHION_SECS = 1.0
+MAX_START_CUSHION_SECS = 3.0
+
+
 # ── Service ──────────────────────────────────────────────────────────────────
 
 
@@ -808,13 +926,25 @@ class GeminiDirectedTTSService(GeminiTTSService):
         chunk_min_chars: int = 220,
         chunk_next_min_chars: int = 400,
         chunk_max_hold_secs: float = 1.0,
+        start_cushion_secs: float = START_CUSHION_SECS,
+        net_notify: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
+        hold: Any = None,
         **kwargs,
     ):
         self._speaker = speaker
+        self._net = NetMeter(net_notify)
+        self._loop_watch = LoopWatch()
+        self._watch_task: asyncio.Task | None = None
+        self._hold = hold
+        self._pauses_seen = 0
+        self._net_blind = False
+        self._reply_at = 0.0
         # use_genai: parent ka `run_tts` isi par `_run_genai_tts` bulata hai (neeche).
         super().__init__(use_genai=True, **kwargs)
         self._base_style = style.strip()
         self._style = self._base_style
+        self._start_cushion_secs = min(MAX_START_CUSHION_SECS, max(0.0, float(start_cushion_secs)))
+        self._audio_until = 0.0
         self._check_task: asyncio.Task | None = None
         self._text_aggregator = ReplyChunkAggregator(
             min_chars=chunk_min_chars,
@@ -831,6 +961,8 @@ class GeminiDirectedTTSService(GeminiTTSService):
     async def start(self, frame: StartFrame):
         await super().start(frame)
         self._check_task = asyncio.create_task(self._check())
+        if self._watch_task is None:
+            self._watch_task = asyncio.create_task(self._loop_watch.run())
 
     async def _check(self) -> None:
         try:
@@ -839,16 +971,61 @@ class GeminiDirectedTTSService(GeminiTTSService):
             await self.push_error(error_msg=f"stonic:{error.code}: {error}")
 
     async def _close_client(self):
-        task, self._check_task = self._check_task, None
-        if task is not None and not task.done():
-            task.cancel()
+        for task in (self._check_task, self._watch_task):
+            if task is not None and not task.done():
+                task.cancel()
+        self._check_task = None
+        self._watch_task = None
+        self._net.close()
         await self._speaker.close()
 
     async def on_turn_context_created(self, context_id: str):
         await super().on_turn_context_created(context_id)
         # Har naya jawab aam awaaz se shuru hota hai.
         self._style = self._base_style
+        self._audio_until = 0.0
+        self._net_blind = False
+        self._pauses_seen = self._hold_pauses()
+        self._reply_at = time.monotonic()
         await self._speaker.new_reply()
+
+    def _bytes_per_sec(self) -> int:
+        return (self.sample_rate or 24000) * 2
+
+    def _first_release_bytes(self, chunk_size: int) -> int:
+        queued = max(0.0, self._audio_until - time.monotonic())
+        missing = self._start_cushion_secs - queued
+        if missing <= 0:
+            return chunk_size
+        cushion = int(self._start_cushion_secs * self._bytes_per_sec())
+        floor = max(2, min(chunk_size, cushion - (cushion % 2)))
+        need = int(missing * self._bytes_per_sec())
+        return max(floor, need - (need % 2))
+
+    def _sent(self, audio_bytes: int, *, mid_line: bool = False) -> None:
+        now = time.monotonic()
+        if mid_line and self._audio_until > 0:
+            self._check_gap(now)
+        self._audio_until = max(now, self._audio_until) + audio_bytes / self._bytes_per_sec()
+
+    def _hold_pauses(self) -> int:
+        return getattr(self._hold, "pause_count", 0) if self._hold is not None else 0
+
+    def _check_gap(self, now: float) -> None:
+        late = now - self._audio_until
+        if late < NET_GAP_SECS:
+            return
+        if not getattr(self._speaker, "measures_network", True):
+            return
+        if self._hold is not None and (self._hold.holding or self._hold_pauses() != self._pauses_seen):
+            self._net_blind = True
+        if self._loop_watch.stalled_since(self._reply_at) and not self._net_blind:
+            logger.debug(f"Awaaz {late:.2f} s ruki — engine is jawab mein atka tha, net ki ginti band")
+            self._net_blind = True
+        if self._net_blind:
+            return
+        logger.info(f"Awaaz line ke beech {late:.2f} s ruki — agla tukra net se der se aaya")
+        self._net.gap(late)
 
     async def _push_tts_frames(self, src_frame: AggregatedTextFrame, *args, **kwargs):
         # ... aur har naya paragraph bhi. Parent aage ja kar shuru ki khali
@@ -869,18 +1046,35 @@ class GeminiDirectedTTSService(GeminiTTSService):
                 await self.start_tts_usage_metrics(spoken)
 
                 buffer = b""
+                release: int | None = None
+                released = False
                 async for audio in self._speaker.speak(spoken, style):
                     if first_chunk:
                         await self.stop_ttfb_metrics()
                         first_chunk = False
+                    if release is None:
+                        release = self._first_release_bytes(chunk_size)
                     buffer += audio
+                    if not released:
+                        if len(buffer) < release:
+                            continue
+                        released = True
+                        ready = len(buffer) - (len(buffer) % 2)
+                        held, buffer = buffer[:ready], buffer[ready:]
+                        for start in range(0, len(held), chunk_size):
+                            piece = held[start : start + chunk_size]
+                            self._sent(len(piece))
+                            yield TTSAudioRawFrame(piece, self.sample_rate, 1, context_id=context_id)
+                        continue
                     while len(buffer) >= chunk_size:
                         piece, buffer = buffer[:chunk_size], buffer[chunk_size:]
+                        self._sent(len(piece), mid_line=True)
                         yield TTSAudioRawFrame(piece, self.sample_rate, 1, context_id=context_id)
 
                 # 16-bit awaaz mein adha sample nahi bheja jata.
                 buffer = buffer[: len(buffer) - (len(buffer) % 2)]
                 if buffer:
+                    self._sent(len(buffer), mid_line=released)
                     yield TTSAudioRawFrame(buffer, self.sample_rate, 1, context_id=context_id)
         except SpeechUnavailable as error:
             # Hadd, ghalat key ya plan: line boli nahi jati, app user ko yehi wajah dikhati hai.

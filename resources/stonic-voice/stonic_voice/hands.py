@@ -39,6 +39,14 @@ from typing import Any, Callable
 
 IS_WINDOWS = os.name == "nt"
 
+Area = tuple[int, int, int, int]
+MAP_WINDOWS_PER_SCREEN = 3
+_SKIP_TITLES = frozenset({
+    "windows input experience",
+    "program manager",
+    "microsoft text input application",
+})
+
 
 class HandsError(Exception):
     """Haath ye kaam na kar sake. Matn angrezi mein: dimagh ko jata hai."""
@@ -89,6 +97,69 @@ class Shot:
 
     def b64(self) -> str:
         return base64.b64encode(self.data).decode("ascii")
+
+
+@dataclass(frozen=True)
+class Monitor:
+    """Ek screen aur poori virtual screen mein us ki jagah."""
+
+    number: int
+    left: int
+    top: int
+    width: int
+    height: int
+    primary: bool = False
+
+    @property
+    def area(self) -> Area:
+        return (self.left, self.top, self.width, self.height)
+
+
+def number_monitors(rects: list[tuple[Area, bool]]) -> list[Monitor]:
+    """Primary hamesha 1, phir baayan se daayan / upar se neeche."""
+    ordered = sorted(rects, key=lambda item: (not item[1], item[0][0], item[0][1]))
+    return [
+        Monitor(number=idx, left=area[0], top=area[1], width=area[2], height=area[3], primary=primary)
+        for idx, (area, primary) in enumerate(ordered, 1)
+    ]
+
+
+def where_is(monitor: Monitor, main: Monitor | None) -> str:
+    if monitor.primary or main is None or monitor.number == main.number:
+        return "main screen"
+    cx = monitor.left + monitor.width / 2.0
+    cy = monitor.top + monitor.height / 2.0
+    mx = main.left + main.width / 2.0
+    my = main.top + main.height / 2.0
+    dx, dy = cx - mx, cy - my
+    if abs(dx) >= abs(dy):
+        return f"right of {main.number}" if dx > 0 else f"left of {main.number}"
+    return f"below {main.number}" if dy > 0 else f"above {main.number}"
+
+
+def to_virtual(fx: float, fy: float, area: Area) -> tuple[int, int]:
+    """Ek screen ke hisse (0..1) ko virtual desktop pixels mein badlo."""
+    left, top, width, height = area
+    x = left + round(min(max(float(fx), 0.0), 1.0) * max(width - 1, 0))
+    y = top + round(min(max(float(fy), 0.0), 1.0) * max(height - 1, 0))
+    return int(x), int(y)
+
+
+def to_absolute(x: int, y: int, desktop: Area) -> tuple[int, int]:
+    """Virtual desktop pixel ko MOUSEEVENTF_VIRTUALDESK (0..65535) mein badlo."""
+    left, top, width, height = desktop
+    ax = round((x - left) * 65535 / max(width - 1, 1))
+    ay = round((y - top) * 65535 / max(height - 1, 1))
+    return max(0, min(65535, int(ax))), max(0, min(65535, int(ay)))
+
+
+def clean_title(title: str, limit: int = 60) -> str:
+    cleaned = " ".join(str(title or "").split())
+    if not cleaned or cleaned.lower() in _SKIP_TITLES:
+        return ""
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
 
 
 # ── Keyboard ke naam ─────────────────────────────────────────────────────────
@@ -171,7 +242,13 @@ def modifier_keys(text: str) -> list[int]:
 # ── Windows ka SendInput ─────────────────────────────────────────────────────
 
 _INPUT_MOUSE, _INPUT_KEYBOARD = 0, 1
-_MOVE, _ABSOLUTE = 0x0001, 0x8000
+_MOVE, _ABSOLUTE, _VIRTUALDESK = 0x0001, 0x8000, 0x4000
+_SM_XVIRTUALSCREEN, _SM_YVIRTUALSCREEN, _SM_CXVIRTUALSCREEN, _SM_CYVIRTUALSCREEN = 76, 77, 78, 79
+_MONITORINFOF_PRIMARY = 1
+_MONITOR_DEFAULTTONEAREST = 2
+_GWL_EXSTYLE = -20
+_WS_EX_TOOLWINDOW = 0x00000080
+_DWMWA_CLOAKED = 14
 _WHEEL, _HWHEEL, _WHEEL_NOTCH = 0x0800, 0x1000, 120
 _BUTTONS = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x0020, 0x0040)}
 _KEY_EXTENDED, _KEY_UP, _KEY_UNICODE = 0x0001, 0x0002, 0x0004
@@ -201,8 +278,88 @@ if IS_WINDOWS:
     _user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_Input), ctypes.c_int]
     _user32.SendInput.restype = wintypes.UINT
     _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    _user32.GetCursorPos.restype = wintypes.BOOL
+    _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _user32.GetSystemMetrics.restype = ctypes.c_int
     _user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
     _user32.MapVirtualKeyW.restype = wintypes.UINT
+
+    class _MonitorInfo(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    _MONITOR_ENUM_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+    _ENUM_WINDOWS_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    _user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.c_void_p, _MONITOR_ENUM_PROC, wintypes.LPARAM]
+    _user32.EnumDisplayMonitors.restype = wintypes.BOOL
+    _user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MonitorInfo)]
+    _user32.GetMonitorInfoW.restype = wintypes.BOOL
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    _user32.MonitorFromWindow.restype = wintypes.HMONITOR
+    _user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+    _user32.MonitorFromPoint.restype = wintypes.HMONITOR
+    _user32.EnumWindows.argtypes = [_ENUM_WINDOWS_PROC, wintypes.LPARAM]
+    _user32.EnumWindows.restype = wintypes.BOOL
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.GetWindowLongW.restype = ctypes.c_long
+    _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    _user32.GetWindowTextLengthW.restype = ctypes.c_int
+    _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    _user32.GetWindowTextW.restype = ctypes.c_int
+
+    try:
+        _dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        _dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        _dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+    except Exception:  # noqa: BLE001
+        _dwmapi = None
+
+
+def _monitor_rect(handle: Any) -> tuple[Area, bool] | None:
+    if not IS_WINDOWS or not handle:
+        return None
+    info = _MonitorInfo()
+    info.cbSize = ctypes.sizeof(_MonitorInfo)
+    if not _user32.GetMonitorInfoW(handle, ctypes.byref(info)):
+        return None
+    r = info.rcMonitor
+    area = (int(r.left), int(r.top), max(1, int(r.right - r.left)), max(1, int(r.bottom - r.top)))
+    return area, bool(info.dwFlags & _MONITORINFOF_PRIMARY)
+
+
+def _primary_area() -> Area:
+    if not IS_WINDOWS:
+        return (0, 0, 1, 1)
+    return (0, 0, max(1, int(_user32.GetSystemMetrics(0))), max(1, int(_user32.GetSystemMetrics(1))))
+
+
+def _virtual_desktop() -> Area:
+    if not IS_WINDOWS:
+        return (0, 0, 1, 1)
+    vx = int(_user32.GetSystemMetrics(_SM_XVIRTUALSCREEN))
+    vy = int(_user32.GetSystemMetrics(_SM_YVIRTUALSCREEN))
+    vw = int(_user32.GetSystemMetrics(_SM_CXVIRTUALSCREEN))
+    vh = int(_user32.GetSystemMetrics(_SM_CYVIRTUALSCREEN))
+    if vw > 0 and vh > 0:
+        return (vx, vy, vw, vh)
+    return _primary_area()
+
+
+def _cloaked(hwnd: Any) -> bool:
+    if not IS_WINDOWS or _dwmapi is None or not hwnd:
+        return False
+    val = wintypes.DWORD(0)
+    try:
+        return _dwmapi.DwmGetWindowAttribute(hwnd, _DWMWA_CLOAKED, ctypes.byref(val), ctypes.sizeof(val)) == 0 and bool(val.value)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _send(*inputs: Any) -> None:
@@ -249,9 +406,9 @@ class Hands:
         self.available = IS_WINDOWS
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stonic-hands", initializer=_thread_init if IS_WINDOWS else None)
         self._cancel = threading.Event()
-        # Jahan haathon ne cursor chhora (screen ka hissa). User ne is ke baad
+        # Jahan haathon ne cursor chhora (virtual desktop pixels). User ne is ke baad
         # mouse hilaya ho to agla kaam nahi hota.
-        self._left_at: tuple[float, float] | None = None
+        self._left_at: tuple[int, int] | None = None
 
     async def run(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return await asyncio.get_running_loop().run_in_executor(self._pool, functools.partial(fn, *args, **kwargs))
@@ -277,13 +434,104 @@ class Hands:
         if self._cancel.is_set():
             raise HandsStopped("Stopped.")
 
+    # ── Screens ─────────────────────────────────────────────────────────────
+
+    def monitors(self) -> list[Monitor]:
+        if not self.available:
+            return []
+        rects: list[tuple[Area, bool]] = []
+
+        def _collect(hmon: Any, _hdc: Any, _rc: Any, _data: Any) -> bool:
+            rect = _monitor_rect(hmon)
+            if rect is not None:
+                rects.append(rect)
+            return True
+
+        cb = _MONITOR_ENUM_PROC(_collect)
+        try:
+            _user32.EnumDisplayMonitors(None, None, cb, 0)
+        except Exception:  # noqa: BLE001
+            rects = []
+        if not rects:
+            return [Monitor(1, *_primary_area(), primary=True)]
+        return number_monitors(rects)
+
+    def _monitor_of(self, handle: Any, monitors: list[Monitor]) -> Monitor | None:
+        rect = _monitor_rect(handle)
+        if rect is None:
+            return None
+        area = rect[0]
+        return next((m for m in monitors if m.area == area), None)
+
+    def active_monitor(self, monitors: list[Monitor] | None = None) -> Monitor | None:
+        if not self.available:
+            return None
+        mons = monitors if monitors is not None else self.monitors()
+        if not mons:
+            return None
+        hwnd = _user32.GetForegroundWindow()
+        if hwnd:
+            hmon = _user32.MonitorFromWindow(hwnd, _MONITOR_DEFAULTTONEAREST)
+            found = self._monitor_of(hmon, mons)
+            if found is not None:
+                return found
+        pt = wintypes.POINT()
+        if _user32.GetCursorPos(ctypes.byref(pt)):
+            hmon = _user32.MonitorFromPoint(pt, _MONITOR_DEFAULTTONEAREST)
+            found = self._monitor_of(hmon, mons)
+            if found is not None:
+                return found
+        return None
+
+    def window_map(self, monitors: list[Monitor] | None = None) -> dict[int, list[str]]:
+        if not self.available:
+            return {}
+        mons = monitors if monitors is not None else self.monitors()
+        if not mons:
+            return {}
+        out: dict[int, list[str]] = {m.number: [] for m in mons}
+
+        def _collect(hwnd: Any, _lparam: Any) -> bool:
+            try:
+                if not _user32.IsWindowVisible(hwnd) or _cloaked(hwnd):
+                    return True
+                if _user32.GetWindowLongW(hwnd, _GWL_EXSTYLE) & _WS_EX_TOOLWINDOW:
+                    return True
+                length = _user32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(min(length + 1, 256))
+                _user32.GetWindowTextW(hwnd, buf, len(buf))
+                title = clean_title(buf.value)
+                if not title:
+                    return True
+                hmon = _user32.MonitorFromWindow(hwnd, _MONITOR_DEFAULTTONEAREST)
+                mon = self._monitor_of(hmon, mons)
+                if mon is not None:
+                    bucket = out.setdefault(mon.number, [])
+                    if len(bucket) < MAP_WINDOWS_PER_SCREEN and title not in bucket:
+                        bucket.append(title)
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+
+        cb = _ENUM_WINDOWS_PROC(_collect)
+        try:
+            _user32.EnumWindows(cb, 0)
+        except Exception:  # noqa: BLE001
+            pass
+        return {k: v for k, v in out.items() if v}
+
     # ── Dekhna ──────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _grab() -> Any:
+    def _grab(area: Area | None = None) -> Any:
         from PIL import ImageGrab
 
-        return ImageGrab.grab()
+        if area is None:
+            return ImageGrab.grab()
+        left, top, width, height = area
+        return ImageGrab.grab(bbox=(left, top, left + width, top + height), all_screens=True)
 
     @staticmethod
     def _encode(image: Any, quality: int) -> Shot:
@@ -291,21 +539,21 @@ class Hands:
         image.convert("RGB").save(buffer, format="JPEG", quality=quality)
         return Shot(data=buffer.getvalue(), width=image.width, height=image.height)
 
-    def capture(self, max_dim: int, quality: int = 85, multiple: int = 1) -> Shot:
-        """Poori primary screen, lamba rukh `max_dim` tak."""
+    def capture(self, max_dim: int, quality: int = 85, multiple: int = 1, area: Area | None = None) -> Shot:
+        """Screen (ya di gayi screen area), lamba rukh `max_dim` tak."""
         from PIL import Image
 
-        image = self._grab()
+        image = self._grab(area)
         size = fit_size(image.width, image.height, max_dim, multiple)
         if size != image.size:
             image = image.resize(size, Image.LANCZOS)
         return self._encode(image, quality)
 
-    def zoom(self, region: tuple[float, float, float, float], max_dim: int, quality: int = 90) -> Shot:
+    def zoom(self, region: tuple[float, float, float, float], max_dim: int, quality: int = 90, area: Area | None = None) -> Shot:
         """Screen ka ek hissa (hisson mein: baayan, upar, daayan, neeche), bara kar ke."""
         from PIL import Image
 
-        image = self._grab()
+        image = self._grab(area)
         left, top, right, bottom = (min(max(float(value), 0.0), 1.0) for value in region)
         box = (int(left * image.width), int(top * image.height), math.ceil(right * image.width), math.ceil(bottom * image.height))
         if box[2] - box[0] < 8 or box[3] - box[1] < 8:
@@ -318,31 +566,32 @@ class Hands:
 
     # ── Mouse ───────────────────────────────────────────────────────────────
 
-    @staticmethod
-    def _absolute(fx: float, fy: float) -> tuple[int, int]:
-        return round(min(max(fx, 0.0), 1.0) * 65535), round(min(max(fy, 0.0), 1.0) * 65535)
+    def _move_to(self, x: int, y: int) -> None:
+        ax, ay = to_absolute(int(x), int(y), _virtual_desktop())
+        _send(_mouse(_MOVE | _ABSOLUTE | _VIRTUALDESK, ax, ay))
+        self._left_at = (int(x), int(y))
 
-    def _move(self, fx: float, fy: float) -> None:
-        dx, dy = self._absolute(fx, fy)
-        _send(_mouse(_MOVE | _ABSOLUTE, dx, dy))
-        self._left_at = (fx, fy)
+    def _move(self, fx: float, fy: float, area: Area | None = None) -> None:
+        vx, vy = to_virtual(fx, fy, area or _primary_area())
+        self._move_to(vx, vy)
 
-    def cursor(self) -> tuple[float, float]:
-        """Cursor abhi kahan hai (screen ka hissa)."""
+    def cursor(self) -> tuple[int, int]:
+        """Cursor abhi kahan hai (virtual desktop pixels)."""
+        if not IS_WINDOWS:
+            return (0, 0)
         point = wintypes.POINT()
         _user32.GetCursorPos(ctypes.byref(point))
-        width, height = max(_user32.GetSystemMetrics(0), 1), max(_user32.GetSystemMetrics(1), 1)
-        return point.x / width, point.y / height
+        return int(point.x), int(point.y)
 
     def user_moved(self) -> bool:
         """Haathon ke aakhri kaam ke baad user ne khud mouse hilaya?"""
         if self._left_at is None:
             return False
-        width, height = max(_user32.GetSystemMetrics(0), 1), max(_user32.GetSystemMetrics(1), 1)
-        fx, fy = self.cursor()
-        moved = math.hypot((fx - self._left_at[0]) * width, (fy - self._left_at[1]) * height)
+        cx, cy = self.cursor()
+        lx, ly = self._left_at
+        moved = math.hypot(cx - lx, cy - ly)
         # 1080p par 60 pixel (asal computer agent wali hadd), bari screen par usi nisbat se.
-        return moved > max(40.0, width * 0.031)
+        return moved > max(40.0, _primary_area()[2] * 0.031)
 
     def _with_modifiers(self, modifiers: list[int], action: Callable[[], None]) -> None:
         held: list[int] = []
@@ -360,16 +609,16 @@ class Hands:
                 except HandsError:
                     pass
 
-    def move(self, fx: float, fy: float) -> None:
+    def move(self, fx: float, fy: float, area: Area | None = None) -> None:
         self._check()
-        self._move(fx, fy)
+        self._move(fx, fy, area)
 
-    def click(self, fx: float, fy: float, button: str = "left", count: int = 1, modifiers: list[int] | None = None) -> None:
+    def click(self, fx: float, fy: float, button: str = "left", count: int = 1, modifiers: list[int] | None = None, area: Area | None = None) -> None:
         self._check()
         down, up = _BUTTONS[button]
 
         def press() -> None:
-            self._move(fx, fy)
+            self._move(fx, fy, area)
             self._pause(0.06)  # app ko cursor ke aane ki khabar ho (hover), phir dabao
             for index in range(max(1, min(int(count), 3))):
                 if index:
@@ -380,12 +629,14 @@ class Hands:
 
         self._with_modifiers(modifiers or [], press)
 
-    def drag(self, start: tuple[float, float], end: tuple[float, float], modifiers: list[int] | None = None) -> None:
+    def drag(self, start: tuple[float, float], end: tuple[float, float], modifiers: list[int] | None = None, area: Area | None = None, end_area: Area | None = None) -> None:
         self._check()
+        x0, y0 = to_virtual(start[0], start[1], area or _primary_area())
+        x1, y1 = to_virtual(end[0], end[1], end_area or area or _primary_area())
         down, up = _BUTTONS["left"]
 
         def pull() -> None:
-            self._move(*start)
+            self._move_to(x0, y0)
             self._pause(0.08)
             _send(_mouse(down))
             try:
@@ -394,7 +645,7 @@ class Hands:
                 steps = 14
                 for step in range(1, steps + 1):
                     ratio = step / steps
-                    self._move(start[0] + (end[0] - start[0]) * ratio, start[1] + (end[1] - start[1]) * ratio)
+                    self._move_to(round(x0 + (x1 - x0) * ratio), round(y0 + (y1 - y0) * ratio))
                     self._pause(0.02)
                 self._pause(0.1)
             finally:
@@ -402,14 +653,14 @@ class Hands:
 
         self._with_modifiers(modifiers or [], pull)
 
-    def scroll(self, direction: str, amount: int, at: tuple[float, float] | None = None, modifiers: list[int] | None = None) -> None:
+    def scroll(self, direction: str, amount: int, at: tuple[float, float] | None = None, modifiers: list[int] | None = None, area: Area | None = None) -> None:
         self._check()
         notches = max(1, min(int(amount), MAX_SCROLL))
         flag, sign = {"up": (_WHEEL, 1), "down": (_WHEEL, -1), "right": (_HWHEEL, 1), "left": (_HWHEEL, -1)}[direction]
 
         def roll() -> None:
             if at is not None:
-                self._move(*at)
+                self._move(at[0], at[1], area)
                 self._pause(0.05)
             for _ in range(notches):
                 _send(_mouse(flag, data=sign * _WHEEL_NOTCH))

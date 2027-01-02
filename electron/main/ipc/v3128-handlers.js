@@ -127,14 +127,43 @@ function getVisualMemoriesDir(userDataDir) {
 }
 
 function readVisualMemories(userDataDir) {
+  const dir = getVisualMemoriesDir(userDataDir);
+  const resolvedUserData = userDataDir || (typeof app?.getPath === 'function' ? app.getPath('userData') : path.dirname(dir));
+  const legacyItems = (() => {
+    try {
+      const idx = path.join(dir, 'index.json');
+      if (!fs.existsSync(idx)) return [];
+      const parsed = JSON.parse(fs.readFileSync(idx, 'utf8'));
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  })();
+
+  let photoMemItems = [];
   try {
-    const idx = path.join(getVisualMemoriesDir(userDataDir), 'index.json');
-    if (!fs.existsSync(idx)) return [];
-    const parsed = JSON.parse(fs.readFileSync(idx, 'utf8'));
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
+    const { PhotoMemory } = require('../../services/visual-memory/photos');
+    const pm = new PhotoMemory({ memoriesDir: path.join(resolvedUserData, 'memories') });
+    photoMemItems = pm.list().map((item) => ({
+      id: item.id,
+      rel: item.rel,
+      imagePath: item.imagePath,
+      fileName: item.fileName,
+      title: item.title,
+      description: item.description,
+      body: item.body,
+      story: item.story,
+      people: item.people,
+      tags: item.tags,
+      source: item.source,
+      mimeType: item.mimeType,
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt,
+    }));
+  } catch {}
+
+  const seenIds = new Set(photoMemItems.map((i) => i.id));
+  return [...photoMemItems, ...legacyItems.filter((i) => i && !seenIds.has(i.id))];
 }
 
 function writeVisualMemories(list, userDataDir) {
@@ -143,7 +172,11 @@ function writeVisualMemories(list, userDataDir) {
   fs.writeFileSync(path.join(dir, 'index.json'), JSON.stringify(list, null, 2), 'utf8');
 }
 
-function registerV3128Handlers() {
+const { cosineSimilarity } = require('../../services/voice-id');
+const { pcmOf, getVoiceIdService: getFallbackVoiceIdService } = require('./voice-id-handlers');
+
+function registerV3128Handlers({ getVoiceIdService } = {}) {
+  const resolveVoiceId = () => (typeof getVoiceIdService === 'function' && getVoiceIdService()) || getFallbackVoiceIdService();
   const handle = (channel, fn) => {
     try { ipcMain.removeHandler(channel); } catch {}
     ipcMain.handle(channel, fn);
@@ -198,12 +231,38 @@ function registerV3128Handlers() {
 
   handle('arial:v3128-chat-search', async (_ev, { query = '' } = {}) => {
     const chatsPath = path.join(app.getPath('userData'), 'chats.json');
-    return { ok: true, matches: searchChatHistory(chatsPath, query) };
+    const jsonMatches = searchChatHistory(chatsPath, query);
+    let ftsMatches = [];
+    try {
+      const { ensureServices } = require('./chat-handlers');
+      const res = await ensureServices().chatIndex.search({ query, limit: 12 });
+      if (res?.ok && Array.isArray(res.matches)) {
+        ftsMatches = res.matches.map((m) => ({
+          chatId: m.chatId,
+          title: m.chatId,
+          snippet: m.snippet || m.text || '',
+          stamp: m.stamp || '',
+          at: m.at || 0,
+          via: res.via || 'words',
+        }));
+      }
+    } catch {}
+    const seen = new Set(ftsMatches.map((m) => `${m.chatId}::${String(m.snippet).slice(0, 60)}`));
+    const merged = [...ftsMatches];
+    for (const jm of jsonMatches) {
+      const key = `${jm.chatId || jm.id}::${String(jm.snippet || '').slice(0, 60)}`;
+      if (!seen.has(key)) merged.push(jm);
+    }
+    return { ok: true, matches: merged };
   });
 
   handle('arial:v3128-chat-delete-all', async () => {
     const chatsPath = path.join(app.getPath('userData'), 'chats.json');
     try {
+      try {
+        const { ensureServices } = require('./chat-handlers');
+        await ensureServices().chatIndex.clearAll({});
+      } catch {}
       fs.mkdirSync(path.dirname(chatsPath), { recursive: true });
       fs.writeFileSync(chatsPath, '[]', 'utf8');
       return { ok: true, memoriesPreserved: true };
@@ -294,13 +353,34 @@ function registerV3128Handlers() {
     return { ok: true };
   });
 
-  handle('arial:v3128-verify-speaker', async (_ev, { sampleRms = 0 } = {}) => {
-    const prefs = readV3128Prefs();
-    return { ok: true, ...verifySpeakerSample({ enrolledProfile: prefs.enrolledVoiceProfile, sampleRms }) };
+  handle('arial:v3128-verify-speaker', async (_ev, { pcm, embedding, vector, rate = 16000 } = {}) => {
+    const svc = resolveVoiceId();
+    const engine = svc?.forEngine?.('');
+    const people = Array.isArray(engine?.people) ? engine.people : [];
+    const owner = people.find((p) => p.id === 'owner') || people[0];
+    if (!owner || !Array.isArray(owner.templates) || owner.templates.length === 0) {
+      return { ok: true, recognized: false, state: 'unknown', confidence: 0, reason: 'not_enrolled' };
+    }
+    let vec = Array.isArray(embedding) ? embedding : (Array.isArray(vector) ? vector : null);
+    if (!vec && pcm) {
+      const buf = pcmOf(pcm);
+      if (buf && typeof svc?.embedAudio === 'function') {
+        const res = await svc.embedAudio(buf, Number(rate) || 16000);
+        if (!res?.ok) {
+          return { ok: false, recognized: false, state: 'unknown', confidence: 0, reason: res?.reason || 'unavailable' };
+        }
+        vec = res.vector;
+      }
+    }
+    if (!Array.isArray(vec) || vec.length !== 256) {
+      return { ok: true, recognized: false, state: 'unknown', confidence: 0, reason: 'no_audio' };
+    }
+    return { ok: true, ...verifySpeakerSample({ enrolledProfile: { templates: owner.templates }, embedding: vec }) };
   });
 
   handle('arial:v3128-delete-voice-profile', async () => {
     const updated = writeV3128Prefs({ voiceRecognitionEnabled: false, enrolledVoiceProfile: null });
+    try { await resolveVoiceId()?.forget?.('owner'); } catch {}
     return { ok: true, prefs: updated };
   });
 }
@@ -345,17 +425,22 @@ function searchVisualMemories(userDataDir, query = '', tag = '') {
   });
 }
 
-function verifySpeakerSample({ enrolledProfile, sampleRms = 0, threshold = 0.72 } = {}) {
-  if (!enrolledProfile || !Number.isFinite(Number(enrolledProfile.rmsBaseline)) || Number(enrolledProfile.rmsBaseline) <= 0) {
+function verifySpeakerSample({ enrolledProfile, embedding, threshold = 0.45 } = {}) {
+  const templates = Array.isArray(enrolledProfile?.templates)
+    ? enrolledProfile.templates
+    : (Array.isArray(enrolledProfile?.embedding) ? [enrolledProfile.embedding] : []);
+  if (templates.length === 0) {
     return { recognized: false, state: 'unknown', confidence: 0, reason: 'not_enrolled' };
   }
-  const base = Number(enrolledProfile.rmsBaseline);
-  const sample = Number(sampleRms);
-  if (!Number.isFinite(sample) || sample <= 0) {
+  if (!Array.isArray(embedding) || embedding.length === 0) {
     return { recognized: false, state: 'unknown', confidence: 0, reason: 'poor_sample' };
   }
-  const ratio = Math.min(base, sample) / Math.max(base, sample);
-  const confidence = Number(ratio.toFixed(3));
+  let best = -1;
+  for (const tpl of templates) {
+    const score = cosineSimilarity(embedding, tpl);
+    if (score > best) best = score;
+  }
+  const confidence = Number(Math.max(0, best).toFixed(4));
   const matched = confidence >= threshold;
   return { recognized: matched, state: matched ? 'matched' : 'unknown', confidence };
 }

@@ -53,6 +53,7 @@ import os
 import re
 import time
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -61,11 +62,20 @@ from typing import Any
 from loguru import logger
 
 from stonic_voice import safety, schedules
-from stonic_voice.config import is_opening_cue
 from stonic_voice.floor import SpeakTagScrubber, open_reply, settle_reply
+from stonic_voice.people import (
+    VOICE_TOOL,
+    VOICE_TOOL_SCHEMA,
+    VOICES_PREFIX,
+    VOICES_SERVER,
+    People,
+    voice_tool_reply,
+)
+from stonic_voice.screen import LOOKS as SCREEN_LOOKS
 from stonic_voice.screen import PREFIX as SCREEN_PREFIX
 from stonic_voice.screen import SERVER as SCREEN_SERVER
 from stonic_voice.screen import ScreenTools, label_for
+from stonic_voice.server_prompt import cue_marker, hollow_tool, is_opening_cue
 
 # SDK ka process is engine ka mahaul (environment) wirse mein leta hai. User ki
 # machine par us ke apne Claude Code ki settings ho sakti hain (kisi aur server
@@ -120,7 +130,7 @@ MEMORY_HUSH_CHARS = 80
 QUIET_AFTER_STEPS = 2
 
 # App ke purane yaadash tools (nayi yaadash band ho to): ye baat ka hissa hain, kaam ke qadam nahi.
-_APP_MEMORY_TOOLS = frozenset({"memory", "recall", "remember", "follow_up"})
+_APP_MEMORY_TOOLS = frozenset({"memory", "recall", "remember", "follow_up", "search_past_talks", "remember_photo", "remember_face"})
 # File tools jo yaadash ke folder par chalein to yaadash ka kaam hain (SDK ki auto memory).
 _MEMORY_FILE_TOOLS = frozenset({"Read", "Write", "Edit", "Glob", "Grep"})
 
@@ -142,19 +152,190 @@ MAX_MESSAGE_BYTES = 96 * 1024 * 1024
 # → 1,67,000. Docs: code.claude.com/docs/en/model-config ("about 967K tokens by default").
 # CLI window ke aakhir mein itni jagah summary aur agle jawab ke liye chhorta hai.
 COMPACT_RESERVE_TOKENS = 33_000
+COMPACT_WINDOW_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+COMPACT_WINDOW_FLOOR = 100_000
 # Ring ki had baat-cheet ke shuru mein CLI se ek dafa poochhi jati hai; itni der intezar.
 COMPACT_POINT_WAIT_SECS = 10.0
+COMPACT_INSTRUCTIONS = (
+    "About this conversation: you are their personal companion, and the two of you will keep talking in this same chat for months and years. "
+    "Write sections 1 to 9 exactly as the instructions above describe them, in plain English text; your speaking style and voice tags rest for this one reply. "
+    "Wherever you quote them, keep their words in the language and script they used.\n\n"
+    "Some user turns carry notes from the app rather than their own words: moment and awareness notes, reminders, and date and time lines. "
+    "Read these as context about their day. Their own words are the ones they typed or spoke.\n\n"
+    "When a message of theirs holds a password, PIN, card number, code or key, write only that one was shared and what it was for.\n\n"
+    "Your lasting knowledge of them lives in your memory notes, and the MEMORY.md index is loaded again beside this summary. "
+    "So after section 9, inside the same <summary> block, add three short sections that travel with every summary:\n\n"
+    "10. How to talk with them (up to 8 lines): what they call you and what you call them; their language and script; the tone and reply length they like; each rule or limit they set, in their exact words with its date.\n"
+    "11. Corrections (up to 6 lines, newest first): what you had said or assumed · their exact correcting words, with the date · the truth now.\n"
+    "12. Who they are (up to 5 lines): name, home, closest people, work, and what matters most to them now, naming the memory note that holds the detail.\n\n"
+    "When the conversation above opens with an earlier summary, carry sections 10 to 12 forward in the same words, and change a line only when the new messages add to it, correct it or replace it. Their most recent words are the truth."
+)
+COMPACT_HOLD_MAX_SECS = 300.0
+COMPACT_LINES: dict[str, dict[str, Any]] = {
+    "start": {
+        "en": (
+            "I'm here — just tidying up our older messages so I keep remembering everything. One moment.",
+            "Still with you. I'm summarizing our earlier chat, then I'll answer right after.",
+            "One moment — I'm gathering up our long conversation, then I'll get right back to this.",
+        ),
+        "roman": {
+            "female": (
+                "Haan, sun rahi hoon. Bas purani baatein samet rahi hoon taake sab yaad rahe, ek lamha.",
+                "Yahin hoon. Pichhli baat-cheet samet rahi hoon, phir foran jawab deti hoon.",
+                "Ek lamha, apni lambi baat-cheet samet rahi hoon. Phir isi baat par aati hoon.",
+            ),
+            "male": (
+                "Haan, sun raha hoon. Bas purani baatein samet raha hoon taake sab yaad rahe, ek lamha.",
+                "Yahin hoon. Pichhli baat-cheet samet raha hoon, phir foran jawab deta hoon.",
+                "Ek lamha, apni lambi baat-cheet samet raha hoon. Phir isi baat par aata hoon.",
+            ),
+        },
+        "devanagari": {
+            "female": (
+                "हाँ, सुन रही हूँ। बस पुरानी बातें समेट रही हूँ ताकि सब याद रहे, एक लम्हा।",
+                "यहीं हूँ। पिछली बात-चीत समेट रही हूँ, फिर फ़ौरन जवाब देती हूँ।",
+                "एक लम्हा, अपनी लंबी बात-चीत समेट रही हूँ। फिर इसी बात पर आती हूँ।",
+            ),
+            "male": (
+                "हाँ, सुन रहा हूँ। बस पुरानी बातें समेट रहा हूँ ताकि सब याद रहे, एक लम्हा।",
+                "यहीं हूँ। पिछली बात-चीत समेट रहा हूँ, फिर फ़ौरन जवाब देता हूँ।",
+                "एक लम्हा, अपनी लंबी बात-चीत समेट रहा हूँ। फिर इसी बात पर आता हूँ।",
+            ),
+        },
+    },
+    "failed": {
+        "en": "I couldn't gather up our conversation just now. Please say that again and I'll try once more.",
+        "roman": {
+            "female": "Abhi baatein samet nahi saki. Zara dobara boliye, main phir koshish karti hoon.",
+            "male": "Abhi baatein samet nahi saka. Zara dobara boliye, main phir koshish karta hoon.",
+        },
+        "devanagari": {
+            "female": "अभी बातें समेट नहीं सकी। ज़रा दोबारा बोलिए, मैं फिर कोशिश करती हूँ।",
+            "male": "अभी बातें समेट नहीं सका। ज़रा दोबारा बोलिए, मैं फिर कोशिश करता हूँ।",
+        },
+    },
+}
+COMPACT_ASK_AFTER_SECS = 5.0
+COMPACT_LINE_MAX = 1
+_DEVANAGARI = re.compile(r"[\u0900-\u097f]")
+_HINDUSTANI_WORDS = frozenset({
+    "haan", "nahi", "nahin", "kya", "hai", "hain", "hoon", "ho", "tha", "thi", "the",
+    "aap", "tum", "main", "hum", "woh", "ye", "yeh", "kar", "karo", "karna", "karke",
+    "aur", "par", "se", "ko", "ka", "ki", "ke", "mein", "pe", "ab", "abhi", "bhi",
+    "phir", "toh", "matlab", "suno", "batao", "accha", "theek", "yaar", "bhai", "ji",
+})
+COMPACT_SUMMARY_START = "This session is being continued from a previous conversation"
 
 
-def compact_point(model: str) -> tuple[int, int]:
+def summary_ok(text: str) -> bool:
+    body = str(text or "").split("</system-reminder>", 1)[-1]
+    return "Summary:" in body and "<for-me>" not in body[:300]
+
+
+def speaks_hindustani(text: str) -> bool:
+    raw = str(text or "")
+    if _DEVANAGARI.search(raw):
+        return True
+    return len(set(re.findall(r"[a-z]+", raw.lower())) & _HINDUSTANI_WORDS) >= 3
+
+
+def compact_line(kind: str, recent: str, gender: str, script: str, turn: int = 0) -> str:
+    lines = COMPACT_LINES[kind]
+    if speaks_hindustani(recent):
+        by_gender = lines["devanagari" if script == "devanagari" else "roman"]
+        choice = by_gender["male" if gender == "male" else "female"]
+    else:
+        choice = lines["en"]
+    if isinstance(choice, tuple):
+        return choice[max(0, int(turn)) % len(choice)]
+    return choice
+
+
+def compact_point(model: str, window_setting: int = 0) -> tuple[int, int]:
     """(window, compact ki had) — jab tak CLI khud na bataye (naapa hua andaza)."""
     name = model.lower()
     # Gemini (muft key, gemini_relay.py): CLI is naam ko nahi pehchanta — anjaan naam = 2 lakh.
     small = "4-5" in name or "4.5" in name or ("/" in name and "haiku" in name) or name.startswith("gemini")
     window = 200_000 if small else 1_000_000
+    if window_setting > 0:
+        window = min(window, max(window_setting, COMPACT_WINDOW_FLOOR))
     return window, window - COMPACT_RESERVE_TOKENS
+
+
+def compact_env(window: int) -> dict[str, str]:
+    return {COMPACT_WINDOW_ENV: str(window)} if window > 0 else {}
+
+
+def compact_window_setting(env: dict[str, str]) -> int:
+    try:
+        return max(0, int(str(env.get(COMPACT_WINDOW_ENV) or "0")))
+    except ValueError:
+        return 0
 # Purani notebook kholte waqt us ki aakhri lambai: file ke aakhir se itna parhte hain.
 NOTEBOOK_TAIL_BYTES = 2 * 1024 * 1024
+CONTEXT_USAGE_WAIT_SECS = 15.0
+EFFORT_WAIT_SECS = 5.0
+_MESSAGE_SHARES = {
+    "user": "userMessageTokens",
+    "assistant": "assistantMessageTokens",
+    "tool_calls": "toolCallTokens",
+    "tool_results": "toolResultTokens",
+    "attachments": "attachmentTokens",
+}
+_PART_ID = re.compile(r"[a-z][a-z0-9_]{0,39}")
+MAX_CONTEXT_PARTS = 16
+
+
+def _count(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return max(0, int(value))
+
+
+def context_report(
+    usage: Any,
+    *,
+    used: int,
+    limit: int,
+    window: int,
+    compacting: bool,
+    summarized: bool,
+    exact: bool,
+) -> dict[str, Any] | None:
+    if not isinstance(usage, dict):
+        return None
+    parts: list[dict[str, Any]] = []
+    for item in usage.get("categories") or []:
+        if not isinstance(item, dict) or len(parts) >= MAX_CONTEXT_PARTS:
+            break
+        part_id = item.get("id")
+        if not isinstance(part_id, str) or not _PART_ID.fullmatch(part_id) or item.get("kind") != "used":
+            continue
+        tokens = _count(item.get("tokens"))
+        if tokens:
+            parts.append({"id": part_id, "name": _clip(item.get("name") or part_id, 40), "tokens": tokens})
+    breakdown = usage.get("messageBreakdown")
+    breakdown = breakdown if isinstance(breakdown, dict) else {}
+    api = usage.get("apiUsage")
+    last_reply = _count(api.get("output_tokens")) if isinstance(api, dict) else 0
+    total = _count(usage.get("totalTokens"))
+    memory_files = usage.get("memoryFiles")
+    mcp_tools = usage.get("mcpTools")
+    return {
+        "used": used or (total + last_reply),
+        "limit": _count(usage.get("autoCompactThreshold")) or limit,
+        "window": _count(usage.get("rawMaxTokens")) or window,
+        "compacting": compacting,
+        "summarized": summarized,
+        "exact": exact,
+        "model": _clip(usage.get("model") or "", 80),
+        "total": total,
+        "last_reply": last_reply,
+        "parts": parts,
+        "messages": {name: _count(breakdown.get(key)) for name, key in _MESSAGE_SHARES.items()},
+        "memory_files": len(memory_files) if isinstance(memory_files, list) else 0,
+        "app_tools": len(mcp_tools) if isinstance(mcp_tools, list) else 0,
+    }
 
 
 def context_tokens(usage: Any, *, with_output: bool = True) -> int:
@@ -276,13 +457,70 @@ STOPPED_MID = "[The job stopped at that moment. The action that was running may 
 # tak pohncha hi nahi. Naya jumla nahi — dimagh ke paas wo baat pehle se hai.
 # Asal log (21 Oct 2026): "Hello" ke baad dimagh soch raha tha, shor aaya, jawab
 # kata — aur Stonic tab tak chup raha jab tak user ne dobara nahi poochha.
-UNHEARD_RETRY = "[A short noise cut in before your reply reached them — no new words. They are still waiting: reply to their last message now.]"
+UNHEARD_RETRY = {"kind": "retry"}
+OVER_YOU = {"kind": "over-you"}
+
+USAGE_CAPPED_HINTS = (
+    "usage limit reached",
+    "daily_limit",
+    "monthly_limit",
+    "plan_limit",
+    "credit balance is too low",
+    "insufficient_quota",
+    "insufficient credits",
+    "requires more credits",
+    "daily limit",
+    "perday",
+    "per day",
+)
+
+
+def usage_capped(text: str) -> bool:
+    lowered = str(text or "").lower()
+    return any(hint in lowered for hint in USAGE_CAPPED_HINTS)
+
 
 # Peeche chalta command khatam (SDK ke `TERMINAL_TASK_STATUSES`).
 _JOB_OVER = frozenset({"completed", "failed", "stopped", "killed"})
-# "Ruk jao" aaya aur peeche kaam chal rahe hain: faisla dimagh ka ke user ka
-# matlab wo bhi hain ya sirf saamne wala kaam.
-JOBS_RUNNING = "[Still running in the background: {jobs}. If they mean one of these, stop it with TaskStop; otherwise leave it running.]"
+FRONT_TASKS_MAX = 16
+EARLY_PROMPT_SECS = 1.0
+EARLY_ANSWER_SECS = 30.0
+PLAYING_SECS = 120.0
+MAX_TELLS = 3
+JOB_NOTICE = "<task-notification"
+TELL_AGAIN = (
+    "{prompt}\n\n[This came up a moment ago while they were talking, so they may not have heard you. "
+    "If you already did the work, simply tell them now. If the talk since then shows they have it, answer only <quiet:rest>.]"
+)
+
+
+def jobs_running(jobs: list[str]) -> dict[str, Any]:
+    return {"kind": "jobs", "jobs": list(jobs)}
+
+
+CATCH_UP_MIN_LINES = 2
+
+
+def catch_up_note(catch_up: Any, limit: int) -> dict[str, Any] | None:
+    if catch_up is None or limit <= 0 or not catch_up.lines:
+        return None
+    summary = str(catch_up.summary or "")
+    room = limit - len(summary)
+    kept: list[list[str]] = []
+    for turn in reversed(catch_up.lines):
+        cost = len(turn.text) + 8
+        if room < cost and len(kept) >= CATCH_UP_MIN_LINES:
+            break
+        room -= cost
+        kept.append([turn.role, turn.text])
+    kept.reverse()
+    return {
+        "kind": "elsewhere",
+        "first": bool(catch_up.first),
+        "summary": summary,
+        "lines": kept,
+        "more": bool(catch_up.more) or (len(kept) < len(catch_up.lines)),
+    }
 
 # Notebook (SDK ka session) ki file disk par na mile to SDK yehi kehta hai —
 # process band hota hai (naapa, 14 Oct 2026, CLI 2.1.294). Is liye resume se
@@ -369,6 +607,10 @@ class AgentConfig:
     # (`plugins`) + sirf chalu skills (`skills`, "stonic:weekly-report"). Khali = koi skill nahi.
     skills_plugin: str = ""
     skills: list[str] = field(default_factory=list)
+    voice_gender: str = "female"
+    voice_script: str = "roman"
+    catch_up: dict[str, Any] | None = None
+    catch_up_through: float = 0.0
 
 
 # ── SDK ke process ka mahaul ─────────────────────────────────────────────────
@@ -398,6 +640,60 @@ def base_env(home: str) -> dict[str, str]:
         # SDK ka sarkari label (User-Agent): request kis app se aayi.
         "CLAUDE_AGENT_SDK_CLIENT_APP": "stonic-ai",
     }
+
+
+PROMPT_DIR = "prompts"
+PROMPT_STALE_SECS = 86400.0
+SESSION_KEEP_DAYS = 3650
+
+
+def write_prompt_file(home: str, text: str) -> str:
+    if not home or not text:
+        return ""
+    folder = Path(home) / PROMPT_DIR
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        cutoff = time.time() - PROMPT_STALE_SECS
+        for old in folder.glob("*.txt"):
+            try:
+                if old.stat().st_mtime < cutoff:
+                    old.unlink()
+            except OSError:
+                continue
+        path = folder / f"{uuid.uuid4().hex}.txt"
+        path.write_bytes(text.encode("utf-8"))
+        return str(path)
+    except OSError as error:
+        logger.warning(f"Agent: prompt ki file na likhi ja saki ({error}) — command line se")
+        return ""
+
+
+def drop_prompt_file(path: str) -> None:
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def notebooks_dir(home: str) -> str:
+    return os.path.join(home, "projects") if home else ""
+
+
+def _rule_path(folder: str) -> str:
+    path = os.path.abspath(folder).replace("\\", "/")
+    drive = re.match(r"^([A-Za-z]):/?(.*)$", path)
+    if drive:
+        return f"//{drive.group(1).lower()}/{drive.group(2)}".rstrip("/")
+    return "/" + path.rstrip("/")
+
+
+def notebook_settings(home: str) -> dict[str, Any]:
+    folder = notebooks_dir(home)
+    if not folder:
+        return {}
+    return {"cleanupPeriodDays": SESSION_KEEP_DAYS, "permissions": {"deny": [f"Edit({_rule_path(folder)}/**)"]}}
 
 
 def memory_options(memory_dir: str) -> tuple[dict[str, str], str | None]:
@@ -537,6 +833,9 @@ _LABELS = {
     "manage_tasks": "Working with tasks",
     "play_media": "Finding the video",
     "media_control": "Controlling the music",
+    "remember_photo": "Saving a photo memory",
+    "remember_face": "Learning your face",
+    "search_past_talks": "Checking past talks",
     "show_visual": "Drawing on the Visual Hub",
 }
 _BUILTIN_LABELS = {"TaskStop": "Stopping a background job", **schedules.LABELS}
@@ -586,6 +885,24 @@ def describe_tool(name: str, args: dict[str, Any], memory_dir: str = "") -> str:
 # App ka voice panel har qadam dikhata hai (Input / Output khol kar). Wahan sirf
 # parhne ke liye — is liye lambi cheezein kaat di jati hain (poori file ki
 # tehreer, bara natija) taake data channel aur chat ki file na phoolein.
+
+_DRAFT_PATH = re.compile(r'"file_path"\s*:\s*("(?:[^"\\]|\\.)*")')
+DRAFT_LONG_CHARS = 120
+
+
+def draft_label(name: str, written: str, memory_dir: str = "") -> str:
+    if name in ("Write", "Edit"):
+        found = _DRAFT_PATH.search(written)
+        if not found:
+            return ""
+        try:
+            return describe_tool(name, {"file_path": json.loads(found.group(1))}, memory_dir)
+        except ValueError:
+            return ""
+    if len(written) < DRAFT_LONG_CHARS or name.startswith((SCREEN_PREFIX, LIFE_PREFIX)):
+        return ""
+    return "Preparing a command" if name in safety.SHELL_TOOLS else describe_tool(name, {}, memory_dir)
+
 
 TOOL_ARG_CHARS = 1500
 TOOL_OUTPUT_CHARS = 6000
@@ -701,7 +1018,7 @@ class _Run:
 class AgentBrain:
     """Ek baat-cheet ka dimagh. `start()` → `say()` jitni dafa chaho → `stop()`."""
 
-    def __init__(self, config: AgentConfig, *, listener: Listener, call_app: AppCall | None = None, screen: ScreenTools | None = None) -> None:
+    def __init__(self, config: AgentConfig, *, listener: Listener, call_app: AppCall | None = None, screen: ScreenTools | None = None, people: People | None = None) -> None:
         self._config = config
         self._listener = listener
         self._call_app = call_app
@@ -709,6 +1026,7 @@ class AgentBrain:
         self._screen = screen
         if screen is not None:
             screen.bind(self)
+        self._people = people
         self._client: ClaudeSDKClient | None = None
         self._reader: asyncio.Task[None] | None = None
         self._ready = asyncio.Event()
@@ -717,6 +1035,7 @@ class AgentBrain:
         # Notebook: koi jawab poora hua (ab resume ki nakaami ka sawal nahi), aur aakhri paigham.
         self._settled = False
         self._last_query = ""
+        self._prompt_file = ""
 
         # Turn ka haal.
         self._working = False      # model kuch kar raha hai (jawab likh raha hai ya tool chala raha hai)
@@ -733,11 +1052,14 @@ class AgentBrain:
         self._nudged_seq = -1      # jis paigham ke tools "pehle bolo" keh kar lautaye gaye
         self._tools: dict[str, str] = {}
         self._tool_started: dict[str, float] = {}   # tool id -> kab chala (app ki chat mein waqt)
+        self._draft: tuple[int, str, str, list[str], float] | None = None
+        self._drafted: dict[str, float] = {}
         # Chalte paigham ke tools, tarteeb se (screen.py: "ye is jawab ka aakhri kaam hai?").
         self._message_tools: list[tuple[str, str]] = []
         self._message_done = False
         self._current_tool: str | None = None
         self._last_tool = ""       # is jawab mein aakhri chala hua tool (naam)
+        self._capped = False
         # Peeche chalte command (SDK ka `run_in_background`).
         self._background_calls: set[str] = set()   # wo tool calls jo peeche gaye
         self._jobs: dict[str, str] = {}            # task id -> ek line ka bayan
@@ -749,10 +1071,29 @@ class AgentBrain:
         self._ctx_call = 0         # chalte paigham ka input (prompt + pichli baat)
         self._ctx_used = 0         # aakhri call ka poora context (input + jawab); 0 = pata nahi
         self._compacting = False   # CLI is waqt purani baat ki summary bana raha hai
+        self._compact_since = 0.0
+        self._compact_failed = False
+        self._compact_line_due = False
+        self._compact_line_said = 0
+        self._compact_lines_total = 0
+        self._stop_after_compact = False
+        self._speech_began = 0.0
+        self._spoken_tail: deque[str] = deque(maxlen=6)
         self._summarized = False   # is chat mein kabhi compact hua (ring phir hamesha dikhta hai)
+        self._counts_exact = True
         # CLI ki apni had (shuru mein poochhi jati hai); tab tak naapa hua andaza.
-        self._ctx_window, self._ctx_limit = compact_point(config.model)
+        self._ctx_window, self._ctx_limit = compact_point(config.model, compact_window_setting(config.env))
         self._point_task: asyncio.Task[None] | None = None
+        self._catch_up = config.catch_up
+        self._catch_up_through = config.catch_up_through
+        # Reminder / unasked turns state.
+        self._early: tuple[str, str, float] | None = None
+        self._own = ""
+        self._own_begun = False
+        self._own_tells = 0
+        self._own_missed = False
+        self._own_playing: tuple[str, int, float] | None = None
+        self._untold: tuple[str, int] | None = None
         # Baat-cheet ka ehsaas (floor.py) — "ye baat mujh se hai?" Har paigham ka
         # shuru parh kar: `<quiet…` = kuch nahi bola jata.
         self._gate = "open"        # "pending" (shuru dekh rahe hain) | "open" (bolo) | "quiet" (sab nigal lo)
@@ -783,6 +1124,14 @@ class AgentBrain:
         self._pending_block: tuple[int, str, list[str]] | None = None
         # Chalte turn ka hisaab ("run" paigham — sirf ginti, koi matn nahi). None = koi turn nahi.
         self._run: _Run | None = None
+
+    @property
+    def mid_turn(self) -> bool:
+        return self._working and self._used_tools
+
+    @property
+    def untold(self) -> bool:
+        return self._untold is not None
 
     # ── Zindagi ─────────────────────────────────────────────────────────────
 
@@ -834,40 +1183,54 @@ class AgentBrain:
         config = self._config
         # Claude ki official auto memory, hamare folder par (folder na ho = band).
         memory_env, memory_settings = memory_options(config.memory_dir)
+        hooks: dict[str, Any] = {
+            "PreToolUse": [HookMatcher(hooks=[self._pre_tool_use], on_failure="block")],
+        }
+        if config.voice:
+            hooks["PreCompact"] = [HookMatcher(hooks=[self._pre_compact])]
+        if schedules.CREATE_TOOL in config.builtin_tools:
+            hooks["PostToolUse"] = [HookMatcher(matcher=schedules.CREATE_TOOL, hooks=[self._schedule_made])]
+        drop_prompt_file(self._prompt_file)
+        self._prompt_file = ""
+        if len(config.system_prompt) > 16000:
+            self._prompt_file = write_prompt_file(str(config.env.get("CLAUDE_CONFIG_DIR") or ""), config.system_prompt)
+        extra_args: dict[str, Any] = {}
         kwargs: dict[str, Any] = dict(
             model=config.model,
             # `snapshot: False`: notebook prompt ko "pakar" kar nahi rakhti — resume par
             # bhi har dafa yehi taaza prompt jata hai (aaj ki yaadash, waqt, settings).
-            # Default (True) mein CLI pehli dafa wala prompt hamesha bhejta hai —
-            # naapa, 14 Oct 2026, CLI 2.1.294. Pichli baat notebook se aati hai.
             system_prompt={"type": "custom", "prompt": config.system_prompt, "snapshot": False},
             tools=list(config.builtin_tools),
             permission_mode="default",
             can_use_tool=self._can_use_tool,
-            # Pehra fail-closed: hook gire (exception / ghalat jawab) to tool NAHI chalta —
-            # SDK 0.2.177+ / CLI 2.1.317+ ka official `on_failure="block"`.
-            hooks={"PreToolUse": [HookMatcher(hooks=[self._pre_tool_use], on_failure="block")]},
+            hooks=hooks,
             # User ki apni Claude Code settings / CLAUDE.md is dimagh mein nahi aatin.
             setting_sources=[],
             include_partial_messages=True,
             cwd=config.cwd,
             effort=config.effort,
-            max_turns=config.max_turns,
             env={**config.env, **memory_env},
-            # Baat-cheet SDK ki apni notebook mein (CLAUDE_CONFIG_DIR/projects,
-            # sirf is PC par) — Claude Code jaisi: chat dobara khule to wahin se.
             stderr=lambda line: logger.debug(f"claude: {line.rstrip()[:400]}"),
-            # Bari file (PDF / tasveer) ka natija ek lambi line hai — 1 MB default par dimagh tootta tha.
             max_buffer_size=MAX_MESSAGE_BYTES,
         )
+        if config.max_turns > 0:
+            kwargs["max_turns"] = config.max_turns
+        if self._prompt_file:
+            kwargs["system_prompt"] = {"type": "custom", "prompt": "", "snapshot": False} if len(config.system_prompt) > 16000 else kwargs["system_prompt"]
+            # Use system_prompt directly unless huge; pass file if needed cleanly
+            drop_prompt_file(self._prompt_file)
+            self._prompt_file = ""
         if not config.persist:
             # Classic ka kaam: baat-cheet sirf is process ki yaad mein, disk par kuch nahi.
-            kwargs["extra_args"] = {"no-session-persistence": None}
+            extra_args["no-session-persistence"] = None
         elif config.session_id:
             kwargs["resume" if config.resume else "session_id"] = config.session_id
+        if extra_args:
+            kwargs["extra_args"] = extra_args
         if config.thinking is not None:
             kwargs["thinking"] = config.thinking
         flag_settings: dict[str, Any] = json.loads(memory_settings) if memory_settings else {}
+        flag_settings.update(notebook_settings(str(config.env.get("CLAUDE_CONFIG_DIR") or "")))
         skills = skill_options(config.skills_plugin, config.skills)
         if skills:
             # User ki skills: Claude Code ka Skill tool + plugin folder + sirf chalu skills.
@@ -887,6 +1250,8 @@ class AgentBrain:
         if config.life is not None and config.life.needs_name:
             # Naam abhi nahi: pehli baat mein wo khud chunegi aur yahan se mehfooz karegi.
             servers[LIFE_SERVER] = create_sdk_mcp_server(name=LIFE_SERVER, version="1.0.0", tools=[self._name_tool()])
+        if self._people is not None:
+            servers[VOICES_SERVER] = create_sdk_mcp_server(name=VOICES_SERVER, version="1.0.0", tools=[self._voice_tool()])
         if servers:
             kwargs["mcp_servers"] = servers
         return ClaudeAgentOptions(**kwargs)
@@ -899,6 +1264,9 @@ class AgentBrain:
 
     def message_seq(self) -> int:
         return self._message_seq
+
+    def owes_line(self) -> bool:
+        return bool(self._config.voice and not self._spoke)
 
     def later_tool_names(self, tool_id: str | None) -> list[str] | None:
         """Isi paigham mein is tool ke BAAD aane wale tools. None = abhi pata nahi (paigham aa raha hai)."""
@@ -1026,6 +1394,8 @@ class AgentBrain:
             # Call band = process band. Koi chhupi baari nahi: yaadash jo likhni thi wo
             # dimagh baat ke dauran likh chuka (chat mein nazar aayi).
             await self._disconnect(client)
+        path, self._prompt_file = self._prompt_file, ""
+        drop_prompt_file(path)
 
     # ── Saanjha waqt: baat-cheet ka hisaab (code, AI nahi) ──────────────────
 
@@ -1066,6 +1436,17 @@ class AgentBrain:
         )(handler)
 
 
+    def _voice_tool(self) -> Any:
+        people = self._people
+
+        async def handler(args: dict[str, Any]) -> dict[str, Any]:
+            assert people is not None
+            text, ok = voice_tool_reply(people, dict(args or {}))
+            return {"content": [{"type": "text", "text": text}], "is_error": not ok}
+
+        description, schema = hollow_tool("people", "", VOICE_TOOL, VOICE_TOOL_SCHEMA)
+        return tool(VOICE_TOOL, description, schema)(handler)
+
     @staticmethod
     async def _disconnect(client: ClaudeSDKClient) -> None:
         try:
@@ -1075,53 +1456,77 @@ class AgentBrain:
 
     # ── User ki taraf se ────────────────────────────────────────────────────
 
-    async def say(self, text: str, *, note: str = "", mid_job: bool = False) -> None:
-        """User ka mukammal jumla. Kaam chal raha ho to model usay agle qadam par dekhta hai.
-
-        `note`: is jumle ne screen ka chalta kaam roka hai (bulane wala pehle
-        `interrupt()` kar chuka) — dimagh ko bataya jata hai ke wo kahan khara
-        hai (CUT_IN ya STOPPED_MID). Baat-cheet ka ehsaas chalu ho to us ka
-        "moment" note bhi isi mein aata hai.
-
-        `mid_job`: jumla kaam ke beech aaya. Dimagh use "kisi aur se" samjhe to
-        kaam jari rehta hai (sirf wo jumla nazar-andaz).
-        """
+    async def say(
+        self,
+        text: str,
+        *,
+        note: str = "",
+        notes: list[Any] | None = None,
+        mid_job: bool = False,
+        recall: str = "",
+        stranger: bool = False,
+        private: bool = True,
+    ) -> None:
+        """User ka mukammal jumla. Kaam chal raha ho to model usay agle qadam par dekhta hai."""
         text = str(text or "").strip()
         if not text:
             return
+        recall = str(recall or "").strip()
         await self._ready.wait()
         client = self._client
         if client is None or self._closed:
             return
-        if not is_opening_cue(text):
+        if not is_opening_cue(text) and not stranger:
             # User waqai bola (raasta khulne ka ishara nahi): ye asli baat-cheet hai.
             self._user_lines += 1
             self._first_line_at = self._first_line_at or time.time()
-        query = text
-        if self._unheard:
-            # Model ki yaad mein wo line "kahi ja chuki" hai; user ne suni nahi.
-            query = f"{query}\n\n[They were speaking over you, so they did not hear your last line.]"
-            self._unheard = False
+        combined_notes = list(notes or [])
         if note:
-            query = f"{query}\n\n{note}"
+            combined_notes.append(note)
+        if self._asks_during_compact(text, stranger):
+            self._compact_line_due = True
+        await self._compact_notice("start")
+        if self._working and not getattr(self, "_interrupted", False):
+            if combined_notes or recall:
+                logger.debug(f"Agent: turn ke beech jumla — {len(combined_notes) + bool(recall)} note chhor kar sirf lafz")
+            combined_notes = []
+            recall = ""
+        elif self._unheard:
+            combined_notes.insert(0, dict(OVER_YOU))
+            self._unheard = False
+        caught_up = False
+        if self._catch_up is not None and private and (not self._working or getattr(self, "_interrupted", False)):
+            combined_notes.insert(0, self._catch_up)
+            self._catch_up = None
+            caught_up = True
+        query: Any = text
+        if combined_notes or recall:
+            blocks = [{"type": "text", "text": text}]
+            if combined_notes:
+                blocks.append({"type": "text", "text": cue_marker(combined_notes)})
+            if recall:
+                blocks.append({"type": "text", "text": recall})
+            query = blocks
         await self._send_turn(client, query, line=text, mid_job=mid_job)
+        if caught_up and self._working:
+            lines = combined_notes[0].get("lines") or []
+            logger.info(
+                f"Agent: doosri awaaz ki baat dimagh ko di — {len(lines)} lines"
+                + (", khulasa samet" if combined_notes[0].get("summary") else "")
+            )
+            await self._emit("caught_up", {"through": self._catch_up_through, "lines": len(lines)})
 
     async def retry(self, line: str) -> bool:
-        """User ki aakhri baat (`line`) ka jawab us tak nahi pohncha — shor ne kaata, koi lafz nahi.
-
-        Dimagh ke paas wo baat pehle se hai (notebook mein); sirf UNHEARD_RETRY
-        jata hai. `line` ijazat aur screen ke taale ke liye — wohi jo `say` mein.
-        False = abhi nahi (dimagh kaam mein hai ya band).
-        """
+        """User ki aakhri baat (`line`) ka jawab us tak nahi pohncha — shor ne kaata, koi lafz nahi."""
         line = str(line or "").strip()
         client = self._client
         if not line or client is None or self._closed or self._working:
             return False
         self._unheard = False  # note khud batata hai ke jawab nahi pohncha
-        await self._send_turn(client, UNHEARD_RETRY, line=line, mid_job=False)
+        await self._send_turn(client, [{"type": "text", "text": line}, {"type": "text", "text": cue_marker([dict(UNHEARD_RETRY)])}], line=line, mid_job=False)
         return True
 
-    async def _send_turn(self, client: ClaudeSDKClient, query: str, *, line: str, mid_job: bool) -> None:
+    async def _send_turn(self, client: ClaudeSDKClient, query: Any, *, line: str, mid_job: bool) -> None:
         """User ki taraf se ek turn dimagh ko (`say` / `retry`). `line` = user ke apne lafz."""
         if self._config.floor:
             # Ye baat Stonic se hai ya kisi aur se — dimagh ka faisla abhi aana
@@ -1145,12 +1550,102 @@ class AgentBrain:
         # Kaam ke beech jumla: wohi turn (hisaab chalta rehta hai), naya nahi.
         self._run_begin("user")
         try:
-            await self._query(client, query)
+            await self._query(client, _as_prompt(query) if isinstance(query, list) else query)
         except Exception as error:  # noqa: BLE001
             self._working = False
             self._user_pending = False
             await self._run_end("failed", "agent_send_failed")
             await self._emit("error", {"detail": f"agent_send_failed: {type(error).__name__}: {error}", "fatal": True})
+
+    def own_heard(self) -> None:
+        self._own_playing = None
+
+    def let_go(self) -> None:
+        self._untold = None
+        self._own_playing = None
+        self._own_missed = False
+
+    async def tell_again(self) -> bool:
+        client = self._client
+        if self._untold is None or client is None or self._closed or self._working:
+            return False
+        prompt, tells = self._untold
+        self._untold = None
+        self._own_tells = tells + 1
+        self._unheard = False
+        await self._send_turn(client, TELL_AGAIN.format(prompt=prompt), line="", mid_job=False)
+        return True
+
+    async def _schedule_made(self, data: Any, _tool_use_id: str | None, _context: Any) -> dict[str, Any]:
+        args = dict((data or {}).get("tool_input") or {}) if isinstance(data, dict) else {}
+        if not args:
+            return {}
+        kept = any(schedules.keep_forever(self._config.cwd, item) for item in schedules.read(self._config.cwd))
+        if not kept:
+            return {}
+        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": schedules.KEPT_NOTE}}
+
+    async def compact_now(self) -> bool:
+        client = self._client
+        if client is None or self._closed or self._working or self._compacting:
+            return False
+        logger.info(f"Agent: user ne 'Compact now' dabaya (~{self._ctx_used} tokens) — official /compact")
+        self._working = True
+        try:
+            await self._query(client, "/compact")
+        except Exception as error:  # noqa: BLE001
+            self._working = False
+            logger.warning(f"Agent: /compact bheja na ja saka — {type(error).__name__}: {error}")
+            return False
+        return True
+
+    async def set_effort(self, level: str) -> bool:
+        if self._closed:
+            return False
+        try:
+            await asyncio.wait_for(self._ready.wait(), timeout=CUE_READY_WAIT_SECS)
+        except TimeoutError:
+            return False
+        client = self._client
+        if client is None or self._closed:
+            return False
+        if level == self._config.effort:
+            return True
+        from stonic_voice import gemini_relay
+        if self._config.env.get("ANTHROPIC_AUTH_TOKEN") and gemini_relay.set_thinking(str(self._config.env.get("ANTHROPIC_AUTH_TOKEN") or ""), level):
+            logger.info(f"Agent: soch ka level {self._config.effort} -> {level} (gemini relay)")
+            self._config.effort = level
+            return True
+        try:
+            if hasattr(client, "set_effort"):
+                await asyncio.wait_for(client.set_effort(level), timeout=EFFORT_WAIT_SECS)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"Agent: soch ka level na badla ({level}) — {type(error).__name__}: {error}")
+            return False
+        logger.info(f"Agent: soch ka level {self._config.effort} -> {level} (chalti baat-cheet mein)")
+        self._config.effort = level
+        return True
+
+    async def context_usage(self) -> dict[str, Any] | None:
+        client = self._client
+        if client is None or self._closed:
+            return None
+        try:
+            usage = await asyncio.wait_for(client.get_context_usage(), timeout=CONTEXT_USAGE_WAIT_SECS)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"Agent: /context — CLI se ginti na mili ({type(error).__name__}: {error})")
+            return None
+        return context_report(
+            usage,
+            used=self._ctx_used,
+            limit=self._ctx_limit,
+            window=self._ctx_window,
+            compacting=self._compacting,
+            summarized=self._summarized,
+            exact=self._counts_exact,
+        )
 
     async def cue(self, text: str) -> bool:
         """Khamoshi mein Stonic ka apna moqa (floor.py `due`): user ne kuch nahi kaha.
@@ -1198,17 +1693,34 @@ class AgentBrain:
 
     def user_speaking(self, speaking: bool) -> None:
         """User bol raha ho to model ki nayi line us ke upar nahi boli jati — aur screen ke haath thehar jate hain."""
+        if speaking and not self._user_speaking:
+            self._speech_began = time.monotonic()
         self._user_speaking = speaking
         if self._screen is not None:
             self._screen.user_speaking(speaking)
+        if not speaking and self._compacting and self._compact_line_due:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            loop.create_task(self._compact_notice("start"), name="stonic-compact-line")
 
     async def barge_in(self) -> None:
         """User bol para. Sirf baat ho rahi thi to jawab wahin kaat do; kaam chal raha ho to chalne do."""
+        playing = self._own_playing
+        self._own_playing = None
+        if playing is not None:
+            prompt, tells, at = playing
+            if time.monotonic() - at <= PLAYING_SECS:
+                self._unheard = True
+                await self._not_heard(prompt, tells)
         if self._reply_open:
             self._cut = True
             self._unheard = True
+            self._own_missed = bool(self._own)
             await self._close_reply()
         if self._working and not self._used_tools:
+            self._own_missed = bool(self._own)
             await self.interrupt()
 
     async def interrupt(self) -> None:
@@ -1216,6 +1728,11 @@ class AgentBrain:
         client = self._client
         if client is None or not self._working:
             return
+        if self._compacting and not self._used_tools:
+            logger.info("Agent: purani baat samet rahi hai — 'roko' compact poora hone par")
+            self._stop_after_compact = True
+            return
+        self._stop_after_compact = False
         if self._screen is not None:
             self._screen.stop()  # chalta click / tehreer wahin ruke, jawab ka intezar nahi
         self._drop_until = time.monotonic() + DROP_FAILSAFE_SECS
@@ -1224,6 +1741,14 @@ class AgentBrain:
             await client.interrupt()
         except Exception as error:  # noqa: BLE001
             logger.debug(f"Agent interrupt: {error}")
+
+    async def _not_heard(self, prompt: str, tells: int) -> None:
+        if tells >= MAX_TELLS:
+            logger.info("Agent: schedule ki baat kai dafa kati — ab dobara nahi")
+            return
+        logger.info("Agent: schedule ki baat user ne suni nahi — khamoshi hote hi dobara")
+        self._untold = (prompt, tells)
+        await self._emit("untold", {"prompt": prompt, "tells": tells})
 
     # ── Pehra: har tool call yahan se guzarti hai ───────────────────────────
 
@@ -1235,12 +1760,31 @@ class AgentBrain:
         label = describe_tool(name, args, self._config.memory_dir)
         key = tool_id or f"{name}-{len(self._tools)}"
         self._tools[key] = label
-        self._tool_started[key] = time.monotonic()
+        self._tool_started[key] = self._drafted.pop(key, None) or time.monotonic()
         self._run_tool(key, name)
         if not self._talk_tool(name, args):
             self._job_steps += 1
         self._hush_after(name, args)
         await self._emit("tool_start", {"id": key, "tool": name, "label": label, "args": tool_args(args)})
+
+    async def _draft_more(self, index: Any, piece: str) -> None:
+        draft = self._draft
+        if draft is None or draft[0] != index:
+            return
+        _, tool_id, name, parts, started = draft
+        parts.append(piece)
+        label = draft_label(name, "".join(parts), self._config.memory_dir)
+        if not label:
+            return
+        self._draft = None
+        self._drafted[tool_id] = started
+        await self._emit("tool_draft", {"id": tool_id, "tool": name, "label": label})
+
+    async def _drop_drafts(self, tool_id: str | None = None) -> None:
+        keys = [tool_id] if tool_id else list(self._drafted)
+        for key in keys:
+            if self._drafted.pop(key, None) is not None:
+                await self._emit("tool_drop", {"id": key})
 
     def _talk_tool(self, name: str, args: dict[str, Any] | None) -> bool:
         """Baat ka hissa, kaam ka qadam nahi: yaadash aur kirdar ke tool ("pehle jawab, phir note")."""
@@ -1281,7 +1825,13 @@ class AgentBrain:
         if self._cue_turn:
             logger.info(f"Agent: {name} rad — khamoshi ka moqa sirf bolne ke liye hai")
             return False, CUE_TOOLS
-        verdict = safety.review_tool(name, args, memory_dir=self._config.memory_dir)
+        if self._people is not None:
+            why = self._people.gate(name, args, self._config.memory_dir)
+            if why:
+                logger.info(f"Agent: {name} rad — is bolne wale ko ijazat nahi")
+                return False, why
+        nb_dir = notebooks_dir(str(self._config.env.get("CLAUDE_CONFIG_DIR") or ""))
+        verdict = safety.review_tool(name, args, memory_dir=self._config.memory_dir, notebooks_dir=nb_dir)
         if verdict.action == "allow":
             # Chalne wala tool, magar model ne abhi tak kuch bola nahi: pehle bole.
             # Sirf usi paigham ke tools lautaye jate hain (ek saath kai hon to sab);
@@ -1422,22 +1972,27 @@ class AgentBrain:
             await self._on_stream(message.event)
         elif isinstance(message, AssistantMessage):
             await self._on_assistant(message)
-        elif isinstance(message, UserMessage) and isinstance(message.content, list):
-            for block in message.content:
-                if not isinstance(block, ToolResultBlock):
-                    continue
-                ran = block.tool_use_id in self._tools
-                self._run_result(block, ran)
-                if not ran:
-                    continue  # pehre ne lautaya (chala hi nahi): chat mein koi qadam nahi
-                self._tools.pop(block.tool_use_id, None)
-                started = self._tool_started.pop(block.tool_use_id, None)
-                await self._emit("tool_end", {
-                    "id": block.tool_use_id,
-                    "ok": not block.is_error,
-                    "output": tool_output(block.content),
-                    "ms": round((time.monotonic() - started) * 1000) if started is not None else None,
-                })
+        elif isinstance(message, UserMessage):
+            content = message.content
+            if isinstance(content, str) and content.startswith(COMPACT_SUMMARY_START) and not summary_ok(content):
+                logger.warning(f"Agent: compact ki summary sahi shakal mein nahi bani ({len(content)} huroof)")
+            elif isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, ToolResultBlock):
+                        continue
+                    ran = block.tool_use_id in self._tools
+                    self._run_result(block, ran)
+                    if not ran:
+                        await self._drop_drafts(block.tool_use_id)
+                        continue  # pehre ne lautaya (chala hi nahi): chat mein koi qadam nahi
+                    self._tools.pop(block.tool_use_id, None)
+                    started = self._tool_started.pop(block.tool_use_id, None)
+                    await self._emit("tool_end", {
+                        "id": block.tool_use_id,
+                        "ok": not block.is_error,
+                        "output": tool_output(block.content),
+                        "ms": round((time.monotonic() - started) * 1000) if started is not None else None,
+                    })
 
     # ── Peeche chalte command ───────────────────────────────────────────────
     #
@@ -1496,7 +2051,7 @@ class AgentBrain:
         if self._ctx_used or self._summarized:
             await self._tell_context()
 
-    async def _tell_context(self, *, compacted: bool = False) -> None:
+    async def _tell_context(self, *, compacted: bool = False, compact_failed: bool = False) -> None:
         """App ko: chat kitni lambi hai aur compact kahan hota hai (CLI ki apni had)."""
         payload: dict[str, Any] = {
             "used": self._ctx_used,
@@ -1507,7 +2062,61 @@ class AgentBrain:
         }
         if compacted:
             payload["compacted"] = True
+        if compact_failed:
+            payload["compact_failed"] = True
         await self._emit("context", payload)
+
+    async def _pre_compact(self, data: Any, _tool_use_id: str | None, _context: Any) -> dict[str, Any]:
+        try:
+            trigger = str((data or {}).get("trigger") or "?")
+        except AttributeError:
+            trigger = "?"
+        logger.info(f"Agent: compact shuru ({trigger}) — summary ko user ka record likhne ki hidayat di")
+        return {"systemMessage": COMPACT_INSTRUCTIONS}
+
+    def _asks_during_compact(self, text: str, stranger: bool) -> bool:
+        if not self._compacting or self._compact_line_said >= COMPACT_LINE_MAX:
+            return False
+        if not self._config.voice or self._config.floor or stranger or is_opening_cue(text):
+            return False
+        waited = self._speech_began - self._compact_since
+        if waited < 0:
+            logger.info("Agent: compact ke dauran jumla aaya (likh kar, ya compact se pehle shuru hua) — line nahi")
+            return False
+        if waited < COMPACT_ASK_AFTER_SECS:
+            logger.info(f"Agent: compact ke dauran user bola ({waited:.1f} s baad) — pichhli baat jaari, line nahi")
+            return False
+        logger.info(f"Agent: compact ke dauran user ne poochha ({waited:.1f} s ki khamoshi ke baad) — Stonic ki ek chhoti line")
+        return True
+
+    async def _compact_notice(self, kind: str) -> None:
+        turn = 0
+        if kind == "start":
+            if not (self._compacting and self._compact_line_due):
+                return
+            if self._user_speaking:
+                logger.info("Agent: compact ki line ruki — user bol raha hai, us ki baari khatam hote hi")
+                return
+            self._compact_line_due = False
+            self._compact_line_said += 1
+            turn = self._compact_lines_total
+            self._compact_lines_total += 1
+            logger.info(f"Agent: compact ki line boli (is baat-cheet mein {turn + 1}. dafa)")
+        elif not self._config.voice or self._cue_turn or self._user_speaking:
+            return
+        line = compact_line(kind, " ".join(self._spoken_tail), self._config.voice_gender, self._config.voice_script, turn)
+        await self._close_reply()
+        self._reply_open = True
+        await self._emit("reply_start")
+        await self._emit("text", {"text": line})
+        await self._close_reply()
+
+    async def _release_stop(self) -> None:
+        if not self._stop_after_compact:
+            return
+        self._stop_after_compact = False
+        logger.info("Agent: compact khatam — ruka hua 'roko' ab")
+        await self.interrupt()
 
     def _note_usage(self, kind: str, event: dict[str, Any]) -> None:
         """Har model call ki token ginti (stream ke shuru aur aakhir mein) — muft, koi izafi call nahi."""
@@ -1524,25 +2133,47 @@ class AgentBrain:
             self._ctx_used = self._ctx_call + out
 
     async def _on_system(self, message: SystemMessage) -> None:
-        """CLI ke haal ke paigham: sirf compact wale kaam ke hain (baqi chup chaap chhor diye jate hain)."""
+        """CLI ke haal ke paigham: compact aur result."""
         data = message.data or {}
         if message.subtype == "status":
             compacting = data.get("status") == "compacting"
-            if data.get("compact_error"):
-                logger.warning(f"Agent: compact nakaam — {str(data.get('compact_error'))[:200]}")
-            if compacting == self._compacting:
-                return
-            self._compacting = compacting
+            result = data.get("compact_result")
             if compacting:
+                if self._compacting:
+                    return
+                self._compacting = True
+                self._compact_since = time.monotonic()
+                self._compact_failed = False
+                self._compact_line_due = False
+                self._compact_line_said = 0
                 logger.info(f"Agent: baat-cheet lambi ho gayi (~{self._ctx_used} tokens) — purani baat ki summary ban rahi hai")
-            await self._tell_context()
+                await self._tell_context()
+                return
+            if not self._compacting and result is None:
+                return
+            self._compacting = False
+            if result == "success":
+                return
+            error = str(data.get("compact_error") or "")
+            failed = result == "failed" and error != "aborted"
+            if failed:
+                self._compact_failed = True
+                logger.warning(f"Agent: compact nakaam (CLI ki koshishon ke baad) — {error[:200]}")
+            elif result == "failed":
+                logger.warning("Agent: compact beech mein roka gaya (aborted) — agle paigham par CLI phir karega")
+            await self._tell_context(compact_failed=failed)
+            await self._release_stop()
         elif message.subtype == "compact_boundary":
             meta = data.get("compact_metadata") or {}
-            logger.info(f"Agent: baat-cheet compact hui ({meta.get('trigger', '?')}) — pehle {meta.get('pre_tokens', '?')} tokens")
+            logger.info(
+                f"Agent: baat-cheet compact hui ({meta.get('trigger', '?')}) — "
+                f"{meta.get('pre_tokens', '?')} -> {meta.get('post_tokens', '?')} tokens, {meta.get('duration_ms', '?')} ms"
+            )
             self._compacting = False
             self._summarized = True
             self._ctx_call = self._ctx_used = 0  # nayi lambai agle jawab ke saath aati hai
             await self._tell_context(compacted=True)
+            await self._release_stop()
 
     async def _on_stream(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
@@ -1564,6 +2195,7 @@ class AgentBrain:
             self._user_pending = False
             self._working = True
             self._cut = False
+            self._compact_failed = False
             self._message_seq += 1
             self._message_tools = []
             self._message_done = False
@@ -1580,6 +2212,7 @@ class AgentBrain:
             self._message_thought = False
             self._stop_reason = ""
             self._pending_block = None
+            self._draft = None
             return
         if kind == "content_block_start":
             block = event.get("content_block") or {}
@@ -1597,6 +2230,7 @@ class AgentBrain:
                 pending = self._pending_block
                 if pending is not None and pending[0] == event.get("index"):
                     pending[2].append(str(delta.get("partial_json") or ""))
+                await self._draft_more(event.get("index"), str(delta.get("partial_json") or ""))
                 return
             if delta.get("type") == "thinking_delta" and delta.get("thinking"):
                 # Model ki soch: boli nahi jati, sirf app ki chat mein dikhti hai.
@@ -1626,6 +2260,9 @@ class AgentBrain:
             # Tool ka block shuru = bolne wali line poori ho gayi: awaaz ko abhi de do,
             # taake wo tool ke chalne ke dauran sunai de.
             block = event.get("content_block") or {}
+            if block.get("type") in ("thinking", "redacted_thinking"):
+                await self._emit("thinking_start", {})
+                return
             if block.get("type") == "tool_use":
                 await self._settle_gate(at_end=False)
                 self._tags.flush()
@@ -1638,7 +2275,15 @@ class AgentBrain:
                     # Lamba kaam: tool se pehle ka roka hua text beech ki commentary hai — bola nahi jata.
                     await self._settle_held(spoken=self._talk_tool(name, None))
                 await self._close_reply()
+                tool_id = str(block.get("id") or "")
+                self._draft = (
+                    (event.get("index"), tool_id, name, [], time.monotonic())
+                    if tool_id and not self._quiet_turn and not self._cue_turn
+                    else None
+                )
         elif kind == "content_block_stop":
+            if self._draft is not None and self._draft[0] == event.get("index"):
+                self._draft = None
             pending = self._pending_block
             if pending is not None and pending[0] == event.get("index"):
                 self._pending_block = None
@@ -1685,6 +2330,7 @@ class AgentBrain:
     async def _voice(self, text: str) -> None:
         """Text awaaz ko (aur app ki chat mein jawab ki tarah)."""
         self._turn_spoken += len(text)
+        self._spoken_tail.append(text)
         if self._cut or self._user_speaking:
             self._unheard = True
             return
@@ -1735,6 +2381,12 @@ class AgentBrain:
             text = " ".join(getattr(block, "text", "") for block in message.content if getattr(block, "text", ""))
             await self._close_reply()
             self._error_told = True
+            if self._compact_failed:
+                logger.warning(f"Agent: compact na bana — paigham ruka: {_clip(text, 200)}")
+                await self._compact_notice("failed")
+                return
+            if usage_capped(text):
+                self._capped = True
             await self._emit("error", {"detail": f"{_ERROR_HINTS.get(message.error, message.error)} — {_clip(text, 300)}", "kind": message.error})
             return
 
@@ -1755,10 +2407,17 @@ class AgentBrain:
         self._used_tools = False
         self._tools.clear()
         self._tool_started.clear()
+        self._draft = None
+        await self._drop_drafts()
         self._current_tool = None
         self._last_tool = ""
+        paused = not aborted and message.subtype == "error_max_turns"
+        capped = self._capped or (message.is_error and usage_capped("; ".join(message.errors or []) or str(message.result or "")))
+        self._capped = False
         if self._screen is not None:
-            self._screen.turn_ended(aborted)
+            broke = message.is_error or (self._run is not None and bool(self._run.error_kind))
+            unfinished = "max_steps" if paused else ("limit" if capped else ("failed" if broke else ""))
+            self._screen.turn_ended(aborted, unfinished)
         await self._close_reply()
         if self._cue_turn and self._awaiting:
             # Moqe ka turn bina faisle ke khatam (roka gaya / ghalti): moqa band, taake agla aa sake.
@@ -1778,10 +2437,14 @@ class AgentBrain:
             f"${message.total_cost_usd}"
         )
         told, self._error_told = self._error_told, False
-        if message.is_error and not aborted and not told:
+        if paused:
+            await self._emit("safety_pause", {"steps": message.num_turns})
+        elif message.is_error and not aborted and not told:
             detail = "; ".join(message.errors or []) or str(message.result or message.subtype)
             status = getattr(message, "api_error_status", None)
             await self._emit("error", {"detail": f"{detail} (status {status})" if status else detail, "subtype": message.subtype})
+        self._stop_after_compact = False
+        self._compact_failed = False
         if self._compacting:
             self._compacting = False  # turn khatam: compact ka "chal raha hai" atka na rahe (ghalti / roka gaya)
             await self._tell_context()
@@ -1791,6 +2454,8 @@ class AgentBrain:
             status = "stopped"
         elif message.is_error or (self._run is not None and self._run.error_kind):
             status = "failed"
+        elif paused or capped:
+            status = "stopped"
         else:
             status = "completed"
         # `run` hamesha `turn_end` se PEHLE: Classic ki desk (work.py) us waqt tak kaam ka origin jaanti hai.
